@@ -7,7 +7,7 @@
 <a id="english"></a>
 # English
 
-An emulator for the Sharp MZ-2500 (SuperMZ) using ESP32 and the **FabGL** library (Work in Progress). It supports VGA output (640x400, 16 colours), a PS/2 keyboard and mouse, D88 disk images, the YM2203 sound and a serial-connected external joystick.
+An emulator for the Sharp MZ-2500 (SuperMZ) using ESP32 and the **FabGL** library. It supports VGA output (640x400, 16 colours), a PS/2 keyboard and mouse, D88 disk images, the YM2203 sound and a serial-connected external joystick.
 
 ## 📝 Overview
 
@@ -24,12 +24,10 @@ An emulator for the Sharp MZ-2500 (SuperMZ) using ESP32 and the **FabGL** librar
   - Lines are drawn 8 dots at a time, and the graphics / text of the previous line are reused when they are the same. When a line would come out exactly the same as the line above (200-line graphics and doubled 8-line characters), the line above is copied instead of being drawn.
   - When only the text of a line changed, that line of text is built first, and the line is not drawn again if it comes out the same (characters and PCG often change without changing a given line). For each row of text, the characters that can show dots are listed once, and only those are built on each line.
   - When a frame runs late, its drawing is skipped (never two frames in a row), so the software keeps the real machine's speed.
-- **Status**: work in progress. Runs on real hardware; speed tuning is still going on.
 
-> ⚠️ **Notice Regarding Development & Licenses**
+> ⚠️ **Notice Regarding Development**
 >
 > Most of the main source code is built and modified based on AI-generated code. Therefore, the developer does not completely grasp all internal logic and cannot answer detailed questions regarding source code specifications. Thank you for your understanding.
-> Please refer to the header comments at the beginning of the source code for license details and agree to them before use.
 
 ---
 
@@ -121,7 +119,7 @@ The numeric keypad `,` key of the MZ-2500 is not on the 106 keyboard. LOCK and K
 
 ## 🖱️ Mouse
 
-A PS/2 mouse on the mouse port of the board is connected to the emulated mouse (Z80 SIO channel B, as in Common Source Project). When software selects the mouse (bit 3 of YM2203 port A) and raises DTR of SIO channel B, three bytes (buttons, X movement, Y movement) are received at the speed set through port CDh. The SIO appears at A0h-A3h or B0h-B3h as selected by bit 7 of CDh. Checked on the PC test harness; not yet tested on the ESP32.
+A PS/2 mouse on the mouse port of the board is connected to the emulated mouse (Z80 SIO channel B, as in Common Source Project). When software selects the mouse (bit 3 of YM2203 port A) and raises DTR of SIO channel B, three bytes (buttons, X movement, Y movement) are received at the speed set through port CDh. The SIO appears at A0h-A3h or B0h-B3h as selected by bit 7 of CDh.
 
 ## 🔌 Joystick (External Controller)
 
@@ -152,7 +150,7 @@ IN NO EVENT SHALL FABRIZIO DI VITTORIO OR THE DEVELOPER BE LIABLE FOR ANY DIRECT
 <a id="日本語"></a>
 # 日本語
 
-ESP32 と **FabGL** ライブラリを使った シャープ MZ-2500（SuperMZ）のエミュレータです（開発中）。VGA 出力（640×400・16 色）、PS/2 キーボード・マウス、D88 ディスクイメージ、YM2203 の音、シリアル接続の外部ジョイスティックに対応しています。
+ESP32 と **FabGL** ライブラリを使った シャープ MZ-2500（SuperMZ）のエミュレータです。VGA 出力（640×400・16 色）、PS/2 キーボード・マウス、D88 ディスクイメージ、YM2203 の音、シリアル接続の外部ジョイスティックに対応しています。
 
 ## 📝 概要
 
@@ -180,12 +178,10 @@ ESP32 と **FabGL** ライブラリを使った シャープ MZ-2500（SuperMZ�
   - ラインは 8 ドットずつまとめて描き、前のラインと同じグラフィック・テキストは作り直しません。すぐ上のラインとまったく同じになるライン（200 ラインのグラフィックと、8 ラインの文字を 2 倍にしたテキスト）は、描かずに上のラインを写します。
   - テキストだけが変わったラインは、先にそのラインの文字を作り、前と同じ絵なら描き直しません（文字や PCG が変わっても、そのラインの絵は同じことが多いため）。文字の行ごとに、点が出うる文字の一覧を 1 回だけ作り、毎ラインその文字だけを作ります。
   - フレームが遅れたときはそのフレームの描画を飛ばすので（2 フレーム続けては飛ばさない）、ソフトは実機の速さで動きます。
-- **動作状況**: 開発中です。実機で動いていて、速さの調整を続けています。
 
-> ⚠️ **開発・ライセンスに関するご注意**
+> ⚠️ **開発に関するご注意**
 >
 > メインソースコードの大部分は AI 生成コードをベースに構築・改変しているため、開発者もすべてのロジックを完全に把握しているわけではありません。そのため、ソースコードの詳細な仕様や内部ロジックに関する質問にはお答えできかねます。あらかじめご了承ください。
-> ライセンスの詳細な条件はソースコード冒頭のヘッダコメントを参照し、同意の上でご利用ください。
 
 ---
 
@@ -277,7 +273,7 @@ MZ-2500 のテンキーの `,` は 106 キーボードにありません。MZ-25
 
 ## 🖱️ マウス
 
-ボードのマウス端子につないだ PS/2 マウスを、MZ-2500 のマウス（Z80 SIO のチャンネル B。Common Source Project と同じつなぎ方）として扱います。ソフトがマウスを選び（YM2203 のポート A の bit3）、SIO のチャンネル B の DTR を立てると、3 バイト（ボタン・X の移動量・Y の移動量）がポート CDh で決めた速さで届きます。SIO は CDh の bit7 で A0h〜A3h か B0h〜B3h に出ます。PC の検証環境では確認済みで、ESP32 での確認はまだです。
+ボードのマウス端子につないだ PS/2 マウスを、MZ-2500 のマウス（Z80 SIO のチャンネル B。Common Source Project と同じつなぎ方）として扱います。ソフトがマウスを選び（YM2203 のポート A の bit3）、SIO のチャンネル B の DTR を立てると、3 バイト（ボタン・X の移動量・Y の移動量）がポート CDh で決めた速さで届きます。SIO は CDh の bit7 で A0h〜A3h か B0h〜B3h に出ます。
 
 ## 🔌 ジョイスティック（外部コントローラ）
 
