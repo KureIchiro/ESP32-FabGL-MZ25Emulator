@@ -295,7 +295,7 @@ static void soundQueuePush(uint8_t reg, uint8_t val) {
   opnQHead = next;
 }
 void mzOpnWriteHook(uint8_t reg, uint8_t val) {
-  if (reg < 0x10 || (reg >= 0x28 && reg <= 0xB6)) soundQueuePush(reg, val);
+  if (reg < 0x10 || (reg >= 0x24 && reg <= 0xB6)) soundQueuePush(reg, val);
 }
 void mzBeepHook(bool on) { soundQueuePush(SPK_REG, on ? 0x80 : 0x00); }
 
