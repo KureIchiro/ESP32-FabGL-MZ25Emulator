@@ -41,6 +41,7 @@
 #define EMU_SWITCH 0
 #endif
 #include <fabgl.h>
+#include "emu_settings.h"
 #include <vector>
 #include <algorithm>
 #include "soc/rtc_wdt.h"
@@ -247,13 +248,9 @@ static void joyToKeys() {
     static const uint8_t ten[10] = { MZK(2, 0), MZK(2, 1), MZK(2, 2), MZK(2, 3), MZK(2, 4),
                                      MZK(2, 5), MZK(2, 6), MZK(2, 7), MZK(1, 2), MZK(1, 3) };
     uint8_t m = joyMsx[0];
-    bool up = !(m & 1), dn = !(m & 2), lt = !(m & 4), rt = !(m & 8);
-    int n = -1;
-    if (up) n = lt ? 7 : rt ? 9 : 8;
-    else if (dn) n = lt ? 1 : rt ? 3 : 2;
-    else if (lt) n = 4;
-    else if (rt) n = 6;
-    if (n >= 0) joy[ten[n] >> 3] &= (uint8_t)~(1 << (ten[n] & 7));
+    static const int dirKey[4] = { 8, 2, 4, 6 };
+    for (int d = 0; d < 4; d++)
+      if (!(m & (1 << d))) joy[ten[dirKey[d]] >> 3] &= (uint8_t)~(1 << (ten[dirKey[d]] & 7));
     for (int b = 0; b < 3; b++)
       if (!(m & (0x10 << b))) joy[joyButtonKey[b] >> 3] &= (uint8_t)~(1 << (joyButtonKey[b] & 7));
   }
@@ -931,8 +928,9 @@ static void driveDisk(int d, String &file, int &image) {
   }
 }
 
-static const int MENU_ITEMS = (MZ_LATCH_COPY ? 8 : 7) + EMU_SWITCH;
+static const int MENU_ITEMS = (MZ_LATCH_COPY ? 9 : 8) + EMU_SWITCH;
 static const int MENU_LATCH = 6;
+static const int MENU_SD = MENU_ITEMS - 2 - EMU_SWITCH;
 #if EMU_SWITCH
 static const int MENU_NEXT = MENU_ITEMS - 2;
 static int emuNext = -1;
@@ -956,6 +954,7 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
   for (int i = 0; i < MENU_ITEMS; i++) {
     char line[96];
     if (MZ_LATCH_COPY && i == MENU_LATCH) snprintf(line, sizeof(line), "LatchCpy: %s", mz_latch_copy ? "ON" : "OFF");
+    else if (i == MENU_SD) { char m[48]; emuSdLabel(m, sizeof(m)); snprintf(line, sizeof(line), "SD      : %s", m); }
 #if EMU_SWITCH
     else if (i == MENU_NEXT) { char m[48]; emuNextLabel(emuNext, "MZ2500", m, sizeof(m)); snprintf(line, sizeof(line), "Next    : %s", m); }
 #endif
@@ -986,7 +985,11 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
     canvas->drawText(X0, y, line);
   }
   const char *help = capture >= 0 ? "PRESS THE KEY FOR THIS JOYSTICK BUTTON (F12: CANCEL)"
-                                  : "UP/DOWN: SELECT   ENTER: CHANGE / RUN   (JOYTOKEY: NUMPAD 1-9)";
+                  : cursor == MENU_SD ? "LEFT/RIGHT/ENTER: CHANGE   (SAVED IN ESP32, USED AFTER RESET)"
+#if EMU_SWITCH
+                  : cursor == MENU_NEXT ? "LEFT/RIGHT: SELECT   ENTER: DECIDE (WRITTEN TO SD)"
+#endif
+                                  : "UP/DOWN: SELECT   ENTER: CHANGE / RUN   (JOYTOKEY: NUMPAD 2,4,6,8)";
   const char *texts[2] = { help, msg ? msg : "" };
   for (int k = 0; k < 2; k++) {
     if (strcmp(texts[k], menuShown[MENU_ITEMS + k]) == 0) continue;
@@ -1032,8 +1035,12 @@ static void bootMenu() {
         else if (sc == 0x5A && pos >= 3 && pos <= 5) { capture = pos; redraw = true; }
         else if (sc == 0x5A && pos == 2) { joyToKeyOn = !joyToKeyOn; joyChanged = true; redraw = true; }
         else if (sc == 0x5A && MZ_LATCH_COPY && pos == MENU_LATCH) { mz_latch_copy = !mz_latch_copy; redraw = true; }
+        else if (pos == MENU_SD && (sc == 0x6B || sc == 0x7D)) { emuSdStep(-1); redraw = true; }
+        else if (pos == MENU_SD && (sc == 0x74 || sc == 0x7A || sc == 0x5A)) { emuSdStep(1); redraw = true; }
 #if EMU_SWITCH
-        else if (sc == 0x5A && pos == MENU_NEXT) { emuNext = emuNextCycle(emuNext, "MZ2500"); redraw = true; }
+        else if (pos == MENU_NEXT && (sc == 0x6B || sc == 0x7D)) { emuNext = emuNextStep(emuNext, -1, "MZ2500"); redraw = true; }
+        else if (pos == MENU_NEXT && (sc == 0x74 || sc == 0x7A)) { emuNext = emuNextStep(emuNext, 1, "MZ2500"); redraw = true; }
+        else if (sc == 0x5A && pos == MENU_NEXT) { msg = emuNextCommit(emuNext) ? nullptr : "NEXT.TXT WRITE ERROR"; redraw = true; }
 #endif
         else if (sc == 0x5A) {
           msg = nullptr;
@@ -1304,8 +1311,10 @@ void setup() {
   soundGenerator.setVolume(100);
   soundGenerator.play(true);
 
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
-  bool sdOK = SD.begin(SD_CS, SPI), romOK = false;
+  emuSdLoad(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  SPI.begin(emuSd.sclk, emuSd.miso, emuSd.mosi, emuSd.cs);
+  bool sdOK = SD.begin(emuSd.cs, SPI), romOK = false;
+  if (!sdOK) emuSdFailCanvas(canvas, PS2Controller.keyboard(), 640);
   if (sdOK) {
 #if EMU_SWITCH
     emuSwitchCheck("MZ2500");
