@@ -24,6 +24,7 @@
 #define MZ_CPU_CLOCK      6000000
 #define MZ_LINES_FRAME    448
 #define MZ_CYC_FRAME      108128
+#define MZ_RUNFRAME 1
 #define MZ_CHARS_LINE     108
 #define MZ_SCREEN_W       640
 #define MZ_SCREEN_H       400
@@ -55,7 +56,9 @@ extern "C" uint8_t *mz_rd_map[32], *mz_wr_map[32];
 void mzInit();
 void mzReset();
 void mzFrameStart();
+void mzRunFrame(volatile uint32_t *sndClock, volatile bool *ready);
 void mzLineStart(int line);
+void mzLineIrq();
 void mzLineEnd(int line);
 bool mzIrqPending();
 uint8_t mzIrqAck();
@@ -96,9 +99,16 @@ extern bool mz_latch_copy;
 bool mzVideo4Color();
 void mzVideoSignal(int id, bool on);
 enum { MZV_COLUMN80 = 0, MZV_PAL4096, MZV_REVERSE, MZV_MASK };
-void mzVideoVline(int v);
 extern bool mz_vblank_g, mz_vblank_t;
 extern int mz_hd_ts, mz_hd_te, mz_hd_gs, mz_hd_ge;
+struct MzVline { int tEnd, tStart, gEnd, gStart; uint8_t clear; };
+extern MzVline mz_vl;
+static inline void mzVideoVline(int v) {
+    if (v == mz_vl.tEnd) mz_vblank_t = true;
+    else if (v == mz_vl.tStart) mz_vblank_t = false;
+    if (v == mz_vl.gEnd) { mz_vblank_g = true; mz_vl.clear = 0; }
+    else if (v == mz_vl.gStart) mz_vblank_g = false;
+}
 static inline bool mzVideoVblankG() { return mz_vblank_g; }
 static inline bool mzVideoVblankT() { return mz_vblank_t; }
 void mzRenderLine(int y);
@@ -112,9 +122,10 @@ void mzVideoPalette(uint8_t rgb[16][3]);
 extern uint32_t mz_palette_gen;
 extern uint32_t mz_vram_gen;
 extern uint32_t mz_cg_gen, mz_text_gen, mz_pcg_gen, mz_gv_chunk_gen[1024], mz_tx_chunk_gen[128];
+extern uint8_t mz_pcg_dirty[256];
 static inline void mzMarkVram(uint16_t ofs) { mz_cg_gen++; mz_gv_chunk_gen[(ofs >> 5) & 1023] = ++mz_vram_gen; }
 static inline void mzMarkText(uint16_t ofs) { mz_text_gen++; mz_tx_chunk_gen[(ofs >> 4) & 127] = ++mz_vram_gen; }
-static inline void mzMarkPcg() { mz_text_gen++; mz_pcg_gen = ++mz_vram_gen; }
+static inline void mzMarkPcg(uint16_t ofs) { mz_text_gen++; mz_pcg_gen = ++mz_vram_gen; mz_pcg_dirty[(ofs >> 3) & 255] = 1; }
 bool mzVideoBlinkPhase();
 extern bool mz_render_skip;
 
@@ -136,6 +147,7 @@ uint8_t mzFdcReadIO(uint16_t port);
 void mzFdcWriteIO(uint16_t port, uint8_t val);
 void mzFdcTick1ms();
 void mzFdcLineTick();
+extern uint8_t mz_fdc_active;
 bool mzLoadD88(MzDrive &drv, const uint8_t *fileBuf, uint32_t fileSize);
 uint32_t mzWriteBackD88(const MzDrive &drv, uint8_t *outBuf, uint32_t outBufSize);
 void mzFdcDebugDump(char *buf, int bufSize);

@@ -28,12 +28,14 @@ extern int mz_sp_have;
 int mzSpinHook(struct z80 *z, uint16_t b, uint16_t t, int cyc);
 
 #define Z80CORE_M1_WAIT 1
+#define Z80CORE_CODE_MAP mz_rd_map
+#define Z80CORE_CODE_BITS 11
 #define Z80CORE_RD(a) ({ const uint8_t *pr_ = mz_rd_map[(a) >> 11]; uint8_t vr_; \
   if (__builtin_expect(pr_ != 0, 1)) vr_ = pr_[(a) & 0x07FF]; else { Z80CORE_SYNC_OUT_MEM(); vr_ = MzRdSlow(a); Z80CORE_SYNC_IN_MEM(); } vr_; })
 #define Z80CORE_WR(a, v) do { uint8_t *pw_ = mz_wr_map[(a) >> 11]; \
   if (__builtin_expect(pw_ != 0, 1)) pw_[(a) & 0x07FF] = (v); else { Z80CORE_SYNC_OUT_MEM(); MzWrSlow((a), (v)); Z80CORE_SYNC_IN_MEM(); } } while (0)
-#define Z80CORE_IN(p) ({ Z80CORE_SYNC_OUT(); const uint8_t vi_ = InZ80(p); Z80CORE_SYNC_IN(); vi_; })
-#define Z80CORE_OUT(p, v) do { Z80CORE_SYNC_OUT(); OutZ80((p), (v)); Z80CORE_SYNC_IN(); } while (0)
+#define Z80CORE_IN(p) ({ Z80CORE_SYNC_OUT_MEM(); const uint8_t vi_ = InZ80(p); Z80CORE_SYNC_IN_MEM(); vi_; })
+#define Z80CORE_OUT(p, v) do { Z80CORE_SYNC_OUT_MEM(); OutZ80((p), (v)); Z80CORE_SYNC_IN_MEM(); if (z->map_changed) Z80CORE_EV(); } while (0)
 #define Z80CORE_RETI() mzReti()
 #define Z80CORE_EI() (z->irq = 1)
 #define Z80CORE_IRQ_ACK() ({ Z80CORE_SYNC_OUT(); const int va_ = mzIrqTake(); Z80CORE_SYNC_IN(); z->irq = 0; va_; })

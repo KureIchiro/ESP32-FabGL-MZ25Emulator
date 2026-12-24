@@ -82,6 +82,7 @@ static bool     motor_stopping;
 static int      motor_timer_ms;
 static uint32_t fdc_ms;
 
+uint8_t mz_fdc_active = 1;
 void mzFdcInit(MzDrive *d, int n) {
     drives = d;
     numDrives = n;
@@ -91,6 +92,7 @@ void mzFdcInit(MzDrive *d, int n) {
 }
 
 void mzFdcReset() {
+    mz_fdc_active = 1;
     memset(&fdc, 0, sizeof(fdc));
     fdc.Sector = 1;
     current_drive = 0;
@@ -504,6 +506,7 @@ void mzFdcLineTick() {
     }
     if (fdc_seek_busy > 0) { fdc_seek_busy -= mz_cyc_line; if (fdc_seek_busy <= 0) { fdc_seek_busy = 0; fdc_intrq = true; } }
     if (mode == M_SEARCH) { fdc_search_cyc -= mz_cyc_line; if (fdc_search_cyc <= 0) finish(search_status); }
+    if (mode == M_IDLE && fdc_drq_delay <= 0 && fdc_seek_busy <= 0) mz_fdc_active = 0;
 }
 
 static uint8_t readData() {
@@ -536,6 +539,7 @@ static bool drive_reverse;
 void mzFdcSetReverse(bool on) { drive_reverse = on; }
 
 uint8_t mzFdcReadIO(uint16_t port) {
+    mz_fdc_active = 1;
     switch (port & 0xFF) {
         case 0xD8: return (uint8_t)~readStatus();
         case 0xD9: return (uint8_t)~fdc.Track;
@@ -546,6 +550,7 @@ uint8_t mzFdcReadIO(uint16_t port) {
 }
 
 void mzFdcWriteIO(uint16_t port, uint8_t val) {
+    mz_fdc_active = 1;
     switch (port & 0xFF) {
         case 0xD8: executeCommand((uint8_t)~val); break;
         case 0xD9: fdc.Track = (uint8_t)~val; break;
@@ -578,6 +583,7 @@ void mzFdcWriteIO(uint16_t port, uint8_t val) {
 }
 
 void mzFdcTick1ms() {
+    mz_fdc_active = 1;
     fdc_ms++;
     if (motor_spinning_up) {
         if (--motor_timer_ms <= 0) {

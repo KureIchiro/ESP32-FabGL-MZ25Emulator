@@ -21,6 +21,7 @@ uint8_t **mz_rows = nullptr;
 uint32_t mz_vram_gen = 0;
 uint32_t mz_text_gen = 0, mz_cg_gen = 0;
 uint32_t mz_gv_chunk_gen[1024], mz_tx_chunk_gen[128], mz_pcg_gen;
+uint8_t mz_pcg_dirty[256];
 static uint32_t layout_gen = 1;
 static uint32_t cgl_gen = 1;
 static uint32_t color_gen = 1;
@@ -39,10 +40,11 @@ static bool column80;
 static bool pal_select, screen_reverse, screen_mask;
 static uint8_t latch[4];
 bool mz_latch_copy = false;
-static uint8_t clear_flag;
 static uint16_t GDEVS, GDEVE;
 static uint8_t GDEHS, GDEHE;
 bool mz_vblank_t = true, mz_vblank_g = true;
+MzVline mz_vl;
+static void vlineUpdate();
 int mz_hd_ts, mz_hd_te, mz_hd_gs, mz_hd_ge;
 
 static uint8_t pal256rgb[256][3];
@@ -116,7 +118,7 @@ static const uint8_t dither512[512][2] = {
 };
 static uint8_t digitalCga[8];
 static uint8_t txt64near[64];
-static uint8_t txt64tile[64][2];
+static uint8_t txt64tile[2][64];
 
 static uint8_t analog[16][3];
 static uint8_t pal4096[16][3];
@@ -130,7 +132,7 @@ static const uint8_t pal256out[16][3] = {
 };
 static bool use256;
 
-static const uint8_t *vram_b, *vram_r, *vram_g, *vram_i;
+static uint8_t *vram_b, *vram_r, *vram_g, *vram_i;
 static void buildSpread();
 
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -190,7 +192,7 @@ static void build256(uint8_t reg0a) {
     for (int i = 0; i < 64; i++) {
         const int p = ((i & 0x38) << 1) | (i & 7);
         txt64near[i] = pal256near[p];
-        txt64tile[i][0] = tile256[p][0]; txt64tile[i][1] = tile256[p][1];
+        txt64tile[0][i] = tile256[p][0]; txt64tile[1][i] = tile256[p][1];
     }
 }
 
@@ -208,6 +210,7 @@ void mzVideoInit() {
     vram_b = M.vram + MZ_VPLANE(0); vram_r = M.vram + MZ_VPLANE(1); vram_g = M.vram + MZ_VPLANE(2); vram_i = M.vram + MZ_VPLANE(3);
     build256(0xFF);
     buildSpread();
+    memset(mz_pcg_dirty, 1, sizeof(mz_pcg_dirty));
 }
 
 void mzVideoReset() {
@@ -222,12 +225,13 @@ void mzVideoReset() {
     for (int i = 0; i < 16; i++) palette_reg[i] = (uint8_t)i;
     font_size = true; column80 = false;
     cg_mask = 0x0F; cg_mask256 = 0; cg_mask256_init = true;
-    clear_flag = 0;
+    mz_vl.clear = 0;
     pal_select = screen_reverse = screen_mask = false;
     latch[0] = latch[1] = latch[2] = latch[3] = 0;
     mz_vblank_t = mz_vblank_g = true;
     build256(0xFF);
     updateHdisp();
+    vlineUpdate();
     mz_vram_gen++; mz_text_gen++; mz_cg_gen++; layout_gen++; color_gen++; cgl_gen++;
 }
 
@@ -243,41 +247,37 @@ void mzVideoSignal(int id, bool on) {
     mz_vram_gen++; mz_text_gen++; layout_gen++;
 }
 
-void MZ_FAST mzVideoVline(int v) {
-    if (v == textreg[5] * 2) mz_vblank_t = true;
-    else if (v == textreg[3] * 2) mz_vblank_t = false;
+static void vlineUpdate() {
+    mz_vl.tEnd = textreg[5] * 2; mz_vl.tStart = textreg[3] * 2;
     const uint8_t m = cgreg[0x0E];
     const int k = (m == 0x03 || m == 0x93 || m == 0x19 || m == 0x99) ? 1 : 2;
-    const int ge = (GDEVE * k < MZ_LINES_FRAME) ? GDEVE * k : GDEVE, gs = (GDEVS * k < MZ_LINES_FRAME) ? GDEVS * k : GDEVS;
-    if (v == ge) { mz_vblank_g = true; clear_flag = 0; }
-    else if (v == gs) mz_vblank_g = false;
+    mz_vl.gEnd = (GDEVE * k < MZ_LINES_FRAME) ? GDEVE * k : GDEVE;
+    mz_vl.gStart = (GDEVS * k < MZ_LINES_FRAME) ? GDEVS * k : GDEVS;
 }
 
-static inline bool rmwPlane(uint8_t *p, uint8_t mode, bool on, uint8_t col, uint8_t data) {
-    const uint8_t o = *p;
-    uint8_t v;
-    if (mode == 0x00) v = (uint8_t)((o & ~cgreg[6]) | (on ? (data & col & cgreg[6]) : 0));
-    else if (mode == 0x40) v = (uint8_t)((o & ~data) | (on ? (data & col) : 0));
-    else return false;
-    if (v == o) return false;
-    *p = v;
+static inline bool rmwPlane(uint8_t *p, uint32_t m, uint32_t v) {
+    const uint32_t o = *p, n = (o & ~m) | v;
+    if (n == o) return false;
+    *p = (uint8_t)n;
     return true;
 }
 void MZ_FAST mzVideoRmwWrite(uint16_t addr, uint8_t data) {
-    uint8_t *vb = M.vram + MZ_VPLANE(0), *vr = M.vram + MZ_VPLANE(1), *vg = M.vram + MZ_VPLANE(2), *vi = M.vram + MZ_VPLANE(3);
-    const uint8_t mode = cgreg[5] & 0xC0;
+    const uint32_t r5 = cgreg[5], on = cgreg[4];
+    if (r5 & 0x80) return;
+    const uint32_t m = (r5 & 0x40) ? data : cgreg[6], s = data & m;
+    if (!m) return;
     bool changed = false;
     if (cgreg[0x0E] == 0x03) {
-        uint8_t *p0, *p1;
-        if (addr & 0x4000) { p0 = vg; p1 = vi; } else { p0 = vb; p1 = vr; }
+        uint8_t *const p0 = ((addr & 0x4000) ? vram_g : vram_b) + (addr & 0x3FFF), *const p1 = ((addr & 0x4000) ? vram_i : vram_r) + (addr & 0x3FFF);
         addr &= 0x3FFF;
-        if (cgreg[5] & 1) changed |= rmwPlane(p0 + addr, mode, (cgreg[4] & 1) != 0, cgreg[0], data);
-        if (cgreg[5] & 2) changed |= rmwPlane(p1 + addr, mode, (cgreg[4] & 2) != 0, cgreg[1], data);
+        if (r5 & 1) changed |= rmwPlane(p0, m, (on & 1) ? s & cgreg[0] : 0);
+        if (r5 & 2) changed |= rmwPlane(p1, m, (on & 2) ? s & cgreg[1] : 0);
     } else {
         addr &= 0x7FFF;
-        uint8_t *pl[4] = { vb, vr, vg, vi };
-        for (int k = 0; k < 4; k++)
-            if (cgreg[5] & (1 << k)) changed |= rmwPlane(pl[k] + addr, mode, (cgreg[4] & (1 << k)) != 0, cgreg[k], data);
+        if (r5 & 1) changed |= rmwPlane(vram_b + addr, m, (on & 1) ? s & cgreg[0] : 0);
+        if (r5 & 2) changed |= rmwPlane(vram_r + addr, m, (on & 2) ? s & cgreg[1] : 0);
+        if (r5 & 4) changed |= rmwPlane(vram_g + addr, m, (on & 4) ? s & cgreg[2] : 0);
+        if (r5 & 8) changed |= rmwPlane(vram_i + addr, m, (on & 8) ? s & cgreg[3] : 0);
     }
     if (changed) mzMarkVram(addr);
 }
@@ -358,7 +358,7 @@ void mzVideoWriteIO(uint16_t port, uint8_t data) {
                             case 0x94: case 0x95: case 0x97: case 0x9D: st = 0x4000; sz = 0x4000; break;
                         }
                         for (int k = 0; k < 4; k++) if (data & (1 << k)) memset(M.vram + MZ_VPLANE(k) + st, 0, sz);
-                        clear_flag = 1;
+                        mz_vl.clear = 1;
                         for (uint32_t o = st; o < (uint32_t)st + sz; o += 32) mzMarkVram((uint16_t)o);
                     }
                     break;
@@ -371,6 +371,7 @@ void mzVideoWriteIO(uint16_t port, uint8_t data) {
                 case 0x0E: if ((prev & 0x10) != (data & 0x10)) mzRefreshMap(); break;
                 case 0x18: cg_mask256_init = true; break;
             }
+            if (n >= 0x08 && n <= 0x0E) vlineUpdate();
             if (n >= 0x08 && (prev != data || cgreg[0x09] != prev09 || cgreg[0x0B] != prev0B)) { mz_vram_gen++; mz_cg_gen++; layout_gen++; cgl_gen++; }
             if (cgreg_num & 0x80) cgreg_num = (uint8_t)((cgreg_num & 0xFC) | ((cgreg_num + 1) & 0x03));
             break;
@@ -378,25 +379,33 @@ void mzVideoWriteIO(uint16_t port, uint8_t data) {
         case 0xF4: textreg_num = data; break;
         case 0xF5:
             if (textreg_num < 0x10) {
+                if (textreg[textreg_num] == data) break;
                 if (textreg_num == 0x0A && (textreg[0x0A] & 0x3F) != (data & 0x3F)) build256(data & 0x3F);
                 textreg[textreg_num] = data;
                 if (textreg_num == 7 || textreg_num == 8) updateHdisp();
+                if (textreg_num == 3 || textreg_num == 5) vlineUpdate();
                 layout_gen++;
             } else if (textreg_num >= 0x80 && textreg_num < 0x90) {
+                if (palette_reg[textreg_num & 0x0F] == data) break;
                 palette_reg[textreg_num & 0x0F] = data;
                 color_gen++;
-            }
+            } else break;
             mz_vram_gen++; mz_text_gen++;
             break;
-        case 0xF6: cg_mask = (uint8_t)((data & 7) | ((data & 1) ? 8 : 0)); cg_mask256_init = true; mz_vram_gen++; layout_gen++; break;
-        case 0xF7: font_size = (data & 1) != 0; mz_vram_gen++; mz_text_gen++; layout_gen++; break;
+        case 0xF6: {
+            const uint8_t m = (uint8_t)((data & 7) | ((data & 1) ? 8 : 0));
+            cg_mask256_init = true;
+            if (m != cg_mask) { cg_mask = m; mz_vram_gen++; layout_gen++; }
+            break;
+        }
+        case 0xF7: if (font_size != ((data & 1) != 0)) { font_size = !font_size; mz_vram_gen++; mz_text_gen++; layout_gen++; } break;
     }
 }
 
 uint8_t mzVideoReadIO(uint16_t port) {
     switch (port & 0xFF) {
         case 0xBC: return (cgreg[7] & 0x10) ? compareResult(latch[0], latch[1], latch[2], latch[3]) : latch[0];
-        case 0xBD: return (cgreg[7] & 0x10) ? (uint8_t)((mz_vblank_g ? 0 : 0x80) | clear_flag) : latch[1];
+        case 0xBD: return (cgreg[7] & 0x10) ? (uint8_t)((mz_vblank_g ? 0 : 0x80) | mz_vl.clear) : latch[1];
         case 0xBE: return latch[2];
         case 0xBF: return latch[3];
         case 0xF4: case 0xF5: case 0xF6: case 0xF7: {
@@ -697,7 +706,7 @@ static void renderGeneric(int y, uint8_t *dst) {
             if (t == 0 || t == 16) tc = 255;
             else if (t == 8) tc = 0;
             else if (t < 8) tc = digitalCga[t];
-            else tc = (uint8_t)((txt64tile[(t - 16) & 63][yl] >> sh) & 15);
+            else tc = (uint8_t)((txt64tile[yl][(t - 16) & 63] >> sh) & 15);
             if (inV && x >= hs && x < he) {
                 const uint8_t c = cg[x];
                 const bool fr = (palette_reg[c >> 4] & 0x10) != 0;
@@ -716,6 +725,8 @@ static uint32_t spreadL[256];
 static uint32_t spreadT[256];
 static uint32_t spreadD[16];
 static uint32_t spreadTD[16];
+static uint32_t spreadB2[256], spreadTB2[256];
+static uint32_t spreadD2[256];
 static void buildSpread() {
     for (int v = 0; v < 256; v++) {
         uint32_t l = 0, t = 0;
@@ -733,6 +744,14 @@ static void buildSpread() {
             if (v & (8 >> k)) t |= 0x11u << (8 * k);
         }
         spreadD[v] = d; spreadTD[v] = t;
+    }
+    for (int k = 0; k < 256; k++) {
+        spreadD2[k] = spreadD[k & 15] | (spreadD[k >> 4] << 1);
+        spreadB2[k] = spreadTB2[k] = 0;
+        for (int j = 0; j < 4; j++) {
+            spreadB2[k] |= (uint32_t)(((k >> j) & 1) | (((k >> (4 + j)) & 1) << 1)) << (8 * j);
+            spreadTB2[k] |= (uint32_t)(((k >> (3 - j)) & 1) | (((k >> (7 - j)) & 1) << 1)) << (8 * j);
+        }
     }
 }
 static inline uint32_t fill4(uint32_t v) { return v * 0x11111111u; }
@@ -788,7 +807,20 @@ static void MZ_FAST cellWords(uint16_t src, int i, uint8_t trans, bool dbl, uint
     }
 }
 
-struct MzTextRow { bool valid; uint32_t key, layout; int n; uint8_t x[80]; const uint8_t *p[80]; };
+static uint8_t pcgDotsTab[256];
+static inline uint32_t pcgDots(int ch) {
+    if (mz_pcg_dirty[ch]) {
+        mz_pcg_dirty[ch] = 0;
+        uint8_t f = 0;
+        for (int k = 0; k < 4; k++) {
+            const uint32_t *p = (const uint32_t *)(M.pcg + k * 0x800 + ch * 8);
+            if (p[0] | p[1]) f |= (uint8_t)(1 << k);
+        }
+        pcgDotsTab[ch] = f;
+    }
+    return pcgDotsTab[ch];
+}
+struct MzTextRow { bool valid; uint32_t key, layout; int n; uint8_t x[80]; const uint8_t *p[80]; uint32_t F[80]; };
 static MzTextRow textRowList;
 #ifdef _MSC_VER
 __declspec(noinline)
@@ -804,34 +836,41 @@ static void buildTextRow(uint16_t base, int c, int n, uint32_t key) {
         const uint8_t t1 = M.tvram[src], t2 = M.tvram[0x1000 + src], attr = M.tvram[0x800 + src];
         bool dots = (attr & 0xC0) != 0;
         const uint8_t *pp = nullptr;
+        uint32_t F = 0;
         if (!dots) {
+            const uint8_t col = attr & 7;
             const uint8_t sel = (uint8_t)((t2 & 0xC0) | (attr & 0x38));
-            if (sel & 0x08) {
-                const uint32_t code = font_size ? (uint32_t)t1 << 3 : (uint32_t)(t1 & 0xFE) << 3;
-                pp = M.pcg + 0x800 + code;
-                for (int i = 0; i < lines && !dots; i++) dots = (M.pcg[0x800 + code + i] | M.pcg[0x1000 + code + i] | M.pcg[0x1800 + code + i]) != 0;
+            if (sel == 0x80 || sel == 0xC0) {
+                pp = ((sel == 0x80) ? M.kanji : M.kanji + 0x20000) + (((uint32_t)(t2 & 0x3F) << 11) | ((uint32_t)(font_size ? t1 : t1 & 0xFE) << 3));
+                const uint32_t *q = (const uint32_t *)pp;
+                dots = (q[0] | q[1]) != 0 || (lines == 16 && (q[2] | q[3]) != 0);
+                F = fill4(col ? col : 8);
             } else {
-                const uint8_t *pat;
-                switch (sel) {
-                    case 0x00: case 0x40: pat = M.pcg; break;
-                    case 0x80: pat = M.kanji; break;
-                    case 0xC0: pat = M.kanji + 0x20000; break;
-                    default:
-                        pat = ((sel & 0x30) == 0x10) ? M.pcg + 0x800 : ((sel & 0x30) == 0x20) ? M.pcg + 0x1000 : M.pcg + 0x1800;
-                        break;
+                const uint32_t f = font_size ? pcgDots(t1) : pcgDots(t1 & 0xFE) | pcgDots(t1 | 1);
+                if (sel & 0x08) {
+                    dots = (f & 0x0E) != 0;
+                    pp = M.pcg + 0x800 + ((uint32_t)(font_size ? t1 : t1 & 0xFE) << 3);
+                } else {
+                    const int k = (sel == 0x00 || sel == 0x40) ? 0 : ((sel & 0x30) == 0x10) ? 1 : ((sel & 0x30) == 0x20) ? 2 : 3;
+                    dots = (f >> k) & 1;
+                    pp = M.pcg + k * 0x800 + ((uint32_t)(font_size ? t1 : t1 & 0xFE) << 3);
+                    F = fill4(col ? col : 8);
                 }
-                const bool kanji = (sel == 0x80 || sel == 0xC0);
-                uint32_t code;
-                if (font_size) code = kanji ? (((uint32_t)(t2 & 0x3F) << 11) | ((uint32_t)t1 << 3)) : ((uint32_t)t1 << 3);
-                else code = kanji ? (((uint32_t)(t2 & 0x3F) << 11) | ((uint32_t)(t1 & 0xFE) << 3)) : ((uint32_t)(t1 & 0xFE) << 3);
-                for (int i = 0; i < lines && !dots; i++) dots = pat[code + i] != 0;
             }
         }
-        if (dots) { R.x[R.n] = (uint8_t)x; R.p[R.n] = pp; R.n++; }
+        if (dots) { R.x[R.n] = (uint8_t)x; R.p[R.n] = pp; R.F[R.n] = F; R.n++; }
     }
 }
 
 static uint32_t txw[80];
+static uint32_t txwT, txwNz = 0x3FF;
+#define MZ_GRP_ALL 0x3FFu
+static inline void grpFill(uint32_t *w, uint32_t v) { w[0] = v; w[1] = v; w[2] = v; w[3] = v; w[4] = v; w[5] = v; w[6] = v; w[7] = v; }
+static inline void txwClear(uint32_t T) {
+    uint32_t m = (T == txwT) ? txwNz : MZ_GRP_ALL;
+    for (uint32_t *w = txw; m; m >>= 1, w += 8) if (m & 1) grpFill(w, T);
+    txwT = T; txwNz = 0;
+}
 static uint32_t txwGen, txwLayout, txwSum;
 static int txwKey = -100;
 static bool MZ_FAST_OPT textWords(int r, uint32_t ts) {
@@ -852,32 +891,48 @@ static bool MZ_FAST_OPT textWords(int r, uint32_t ts) {
     if (key == txwKey && (mz_text_gen == txwGen || (layout_gen == txwLayout && ts == txwSum))) return true;
     txwKey = key; txwGen = mz_text_gen; txwLayout = layout_gen; txwSum = ts;
     const uint32_t T = fill4(trans);
-    if (outV) { for (int g = 0; g < 80; g++) txw[g] = T; return false; }
+    if (outV) { txwClear(T); return false; }
     const int mode = textreg[0] & 0x0C;
-    if (i < 0) memset(txw, 0, sizeof(txw));
+    if (i < 0) txwClear(0);
     else if (column80 || mode == 0x04 || mode == 0x08) {
         const bool dbl = !column80;
         const int n = column80 ? 80 : 40;
         const uint16_t base = (!column80 && mode == 0x08) ? (uint16_t)(start + 0x400) : start;
         const uint32_t rk = ts ^ (uint32_t)(c | (n << 8) | (base << 16)) * 0x85EBCA6Bu;
         if (!textRowList.valid || textRowList.key != rk || textRowList.layout != layout_gen) buildTextRow(base, c, n, rk);
-        for (int g = 0; g < 80; g++) txw[g] = T;
+        txwClear(T);
         const MzTextRow &R = textRowList;
         const uint32_t tr = trans ? 0x88888888u : 0;
+        uint32_t nz = 0;
         for (int k = 0; k < R.n; k++) {
             const int x = R.x[k];
-            uint32_t *w = &txw[dbl ? 2 * x : x];
+            const int wi = dbl ? 2 * x : x;
+            uint32_t *w = &txw[wi];
             const uint8_t *p = R.p[k];
-            if (p) {
+            const uint32_t F = R.F[k];
+            if (!p) cellWords((uint16_t)((base + c * n + x) & 0x7FF), i, trans, dbl, w);
+            else if (F) {
+                const uint8_t b = p[i];
+                if (!b) continue;
+                if (!dbl) { const uint32_t m = spreadT[b] * 15u; w[0] = (F & m) | (T & ~m); }
+                else {
+                    const uint32_t m0 = spreadTD[b >> 4] * 15u, m1 = spreadTD[b & 15] * 15u;
+                    w[0] = (F & m0) | (T & ~m0); w[1] = (F & m1) | (T & ~m1);
+                }
+            } else {
                 const uint8_t p1 = p[i], p2 = p[0x800 + i], p3 = p[0x1000 + i], any = (uint8_t)(p1 | p2 | p3);
+                if (!any) continue;
                 if (!dbl) w[0] = spreadT[p1] | (spreadT[p2] << 1) | (spreadT[p3] << 2) | (tr & ~(spreadT[any] * 15u));
                 else {
                     w[0] = spreadTD[p1 >> 4] | (spreadTD[p2 >> 4] << 1) | (spreadTD[p3 >> 4] << 2) | (tr & ~(spreadTD[any >> 4] * 15u));
                     w[1] = spreadTD[p1 & 15] | (spreadTD[p2 & 15] << 1) | (spreadTD[p3 & 15] << 2) | (tr & ~(spreadTD[any & 15] * 15u));
                 }
-            } else cellWords((uint16_t)((base + c * n + x) & 0x7FF), i, trans, dbl, w);
+            }
+            nz |= 1u << (wi >> 3);
         }
+        txwNz = nz;
     } else {
+        txwT = T; txwNz = MZ_GRP_ALL;
         for (int x = 0; x < 40; x++) {
             uint32_t a[2], b[2];
             cellWords((uint16_t)((start + c * 40 + x) & 0x7FF), i, trans, true, a);
@@ -913,6 +968,9 @@ static void shiftRight(uint32_t *w, int s) {
 }
 
 static uint32_t cgw[80];
+static const uint32_t *cgwp = cgw;
+static uint32_t cgwNz;
+static uint32_t cgwChg;
 static uint32_t cgwGen, cgwLayout, cgwSum;
 static int cgwRow = -1;
 
@@ -921,6 +979,63 @@ static uint8_t *rowOwn[MZ_SCREEN_H];
 static bool rowShared[MZ_SCREEN_H / 2];
 static bool cgcValid[MZ_SCREEN_H / 2];
 static uint32_t cgcLayout[MZ_SCREEN_H / 2], cgcSum[MZ_SCREEN_H / 2];
+static uint32_t cgcStamp[MZ_SCREEN_H / 2];
+static uint16_t cgcNz[MZ_SCREEN_H / 2];
+
+static inline void cgSpread320(uint32_t *w, uint32_t b, uint32_t r, uint32_t g, uint32_t i) {
+    const uint32_t m = 0x0F0F0F0Fu;
+    const uint32_t brL = (b & m) | ((r & m) << 4), giL = (g & m) | ((i & m) << 4);
+    const uint32_t brH = ((b >> 4) & m) | (r & ~m), giH = ((g >> 4) & m) | (i & ~m);
+    w[0] = spreadD2[brL & 255] | (spreadD2[giL & 255] << 2);
+    w[1] = spreadD2[brH & 255] | (spreadD2[giH & 255] << 2);
+    w[2] = spreadD2[(brL >> 8) & 255] | (spreadD2[(giL >> 8) & 255] << 2);
+    w[3] = spreadD2[(brH >> 8) & 255] | (spreadD2[(giH >> 8) & 255] << 2);
+    w[4] = spreadD2[(brL >> 16) & 255] | (spreadD2[(giL >> 16) & 255] << 2);
+    w[5] = spreadD2[(brH >> 16) & 255] | (spreadD2[(giH >> 16) & 255] << 2);
+    w[6] = spreadD2[brL >> 24] | (spreadD2[giL >> 24] << 2);
+    w[7] = spreadD2[brH >> 24] | (spreadD2[giH >> 24] << 2);
+}
+static inline void cgSpread640(uint32_t *w, uint32_t b, uint32_t r, uint32_t g, uint32_t i) {
+    w[0] = spreadL[b & 255] | (spreadL[r & 255] << 1) | (spreadL[g & 255] << 2) | (spreadL[i & 255] << 3);
+    w[1] = spreadL[(b >> 8) & 255] | (spreadL[(r >> 8) & 255] << 1) | (spreadL[(g >> 8) & 255] << 2) | (spreadL[(i >> 8) & 255] << 3);
+    w[2] = spreadL[(b >> 16) & 255] | (spreadL[(r >> 16) & 255] << 1) | (spreadL[(g >> 16) & 255] << 2) | (spreadL[(i >> 16) & 255] << 3);
+    w[3] = spreadL[b >> 24] | (spreadL[r >> 24] << 1) | (spreadL[g >> 24] << 2) | (spreadL[i >> 24] << 3);
+}
+#define GV32(p, o) (*(const uint32_t *)((p) + (o)))
+static uint32_t MZ_FAST cgBuild(int kind, uint32_t *w, uint32_t need, uint32_t s1, uint32_t s2, uint8_t r18) {
+    const uint8_t *const vb = vram_b, *const vr = vram_r, *const vg = vram_g, *const vi = vram_i;
+#define CG_MASK(m, k) (((m) & (k)) ? 0xFFFFFFFFu : 0u)
+    uint32_t nz = 0;
+    if (kind == 0) {
+        const uint32_t mb = CG_MASK(r18, 1), mr = CG_MASK(r18, 2), mg = CG_MASK(r18, 4), mi = CG_MASK(r18, 8);
+        for (uint32_t bit = 1; need; need >>= 1, bit <<= 1, w += 8, s1 += 8) {
+            if (!(need & 1)) continue;
+            const uint32_t b0 = GV32(vb, s1) & mb, r0 = GV32(vr, s1) & mr, g0 = GV32(vg, s1) & mg, i0 = GV32(vi, s1) & mi;
+            const uint32_t b1 = GV32(vb, s1 + 4) & mb, r1 = GV32(vr, s1 + 4) & mr, g1 = GV32(vg, s1 + 4) & mg, i1 = GV32(vi, s1 + 4) & mi;
+            const uint32_t a0 = b0 | r0 | g0 | i0, a1 = b1 | r1 | g1 | i1;
+            if (!(a0 | a1)) { grpFill(w, 0); continue; }
+            nz |= bit;
+            if (a0) cgSpread640(w, b0, r0, g0, i0); else w[0] = w[1] = w[2] = w[3] = 0;
+            if (a1) cgSpread640(w + 4, b1, r1, g1, i1); else w[4] = w[5] = w[6] = w[7] = 0;
+        }
+        return nz;
+    }
+    const uint8_t mode = cgreg[0x0E];
+    const uint8_t mB = (mode == 0x14 || mode == 0x94) ? (r18 & 0x0F) : (r18 >> 4), mT = (mode == 0x14 || mode == 0x94) ? (r18 >> 4) : (r18 & 0x0F);
+    const uint32_t bB = CG_MASK(mB, 1), rB = CG_MASK(mB, 2), gB = CG_MASK(mB, 4), iB = CG_MASK(mB, 8);
+    const uint32_t bT = CG_MASK(mT, 1), rT = CG_MASK(mT, 2), gT = CG_MASK(mT, 4), iT = CG_MASK(mT, 8);
+    for (uint32_t bit = 1; need; need >>= 1, bit <<= 1, w += 8, s1 += 4, s2 += 4) {
+        if (!(need & 1)) continue;
+        const uint32_t b0 = GV32(vb, s1) & bB, r0 = GV32(vr, s1) & rB, g0 = GV32(vg, s1) & gB, i0 = GV32(vi, s1) & iB;
+        const uint32_t b1 = GV32(vb, s2) & bT, r1 = GV32(vr, s2) & rT, g1 = GV32(vg, s2) & gT, i1 = GV32(vi, s2) & iT;
+        const uint32_t bot = b0 | r0 | g0 | i0, top = b1 | r1 | g1 | i1;
+        if (!(bot | top)) { grpFill(w, 0); continue; }
+        nz |= bit;
+        if (!top) { cgSpread320(w, b0, r0, g0, i0); continue; }
+        cgSpread320(w, b1 | (b0 & ~top), r1 | (r0 & ~top), g1 | (g0 & ~top), i1 | (i0 & ~top));
+    }
+    return nz;
+}
 
 static bool MZ_FAST cgWords(int y, uint32_t gs) {
     const uint8_t mode = cgreg[0x0E];
@@ -932,15 +1047,15 @@ static bool MZ_FAST cgWords(int y, uint32_t gs) {
         case 0x03: kind = 3; ycg = y; xmax = 80; break;
         default: kind = 4; ycg = 0; xmax = 0; break;
     }
+    cgwChg = MZ_GRP_ALL;
     if (ycg == cgwRow && (mz_cg_gen == cgwGen || (layout_gen == cgwLayout && gs == cgwSum))) return true;
     cgwGen = mz_cg_gen; cgwLayout = layout_gen; cgwSum = gs;
-    if (kind == 4) { memset(cgw, 0, sizeof(cgw)); cgwRow = 0; return false; }
+    if (kind == 4) { memset(cgw, 0, sizeof(cgw)); cgwp = cgw; cgwNz = 0; cgwRow = 0; return false; }
     const bool cacheable = kind <= 1 && rowTab == mz_rows && rowShared[ycg];
-    if (cacheable && cgcValid[ycg] && cgcLayout[ycg] == cgl_gen && cgcSum[ycg] == gs) {
-        memcpy(cgw, rowOwn[2 * ycg + 1], sizeof(cgw));
-        cgwRow = ycg;
-        return false;
-    }
+    const bool have = cacheable && cgcValid[ycg] && cgcLayout[ycg] == cgl_gen;
+    uint32_t *const w = cacheable ? (uint32_t *)rowOwn[2 * ycg + 1] : cgw;
+    cgwp = w; cgwRow = ycg;
+    if (have && cgcSum[ycg] == gs) { cgwNz = cgcNz[ycg]; cgwChg = 0; return false; }
     uint8_t HD = cgreg[0x0F] & 7;
     if (!(mode & 0x02)) HD <<= 1;
     const uint16_t SAD0 = (uint16_t)(cgreg[0x10] | ((cgreg[0x11] & 0x7F) << 8));
@@ -952,60 +1067,67 @@ static bool MZ_FAST cgWords(int y, uint32_t gs) {
     if (ycg < SLN1) { hd = HD; a0 = addrAdvance(SAD0, (uint32_t)ycg * xmax, SAD1); }
     else a0 = addrAdvance(SAD2, (uint32_t)(ycg - SLN1) * xmax, SAD1);
     const bool linear = (a0 <= SAD1) ? (a0 + xmax - 1 <= SAD1) : (a0 + xmax - 1 <= 0x7FFF);
-    uint16_t addr[80];
-    if (!linear) { uint16_t a = a0; for (int x = 0; x < xmax; x++) { addr[x] = a; a = addrStep(a, SAD1); } }
-#define CG_ADDR(x) (linear ? (uint16_t)(a0 + (x)) : addr[x])
     const uint16_t ex = (uint16_t)((mode & 0x80) << 7);
     const uint8_t r18 = cgreg[0x18];
-    if (kind == 0) {
-        const uint16_t sub = (mode & 0x80) ? 0x4000 : 0x0000;
-        const uint8_t mb = (r18 & 1) ? 0xFF : 0, mr = (r18 & 2) ? 0xFF : 0, mg = (r18 & 4) ? 0xFF : 0, mi = (r18 & 8) ? 0xFF : 0;
-        for (int x = 0; x < 80; x++) {
-            const uint16_t src = (uint16_t)(((CG_ADDR(x) ^ sub) | ex) & 0x7FFF);
-            cgw[x] = spreadL[vram_b[src] & mb] | (spreadL[vram_r[src] & mr] << 1) | (spreadL[vram_g[src] & mg] << 2) | (spreadL[vram_i[src] & mi] << 3);
+    const uint16_t sub = (kind == 0) ? ((mode & 0x80) ? 0x4000 : 0x0000) : (mode == 0x15 || mode == 0x95) ? 0x2000 : 0x0000;
+    uint32_t nz = MZ_GRP_ALL;
+    if (kind <= 1 && linear && !(a0 & 3) && !((a0 ^ (a0 + xmax - 1)) & (kind == 0 ? 0x4000 : 0x6000))) {
+        const uint16_t s1 = (uint16_t)(((a0 ^ sub) | ex) & 0x7FFF), s2 = (uint16_t)(((a0 ^ sub ^ 0x2000) | ex) & 0x7FFF);
+        uint32_t need = MZ_GRP_ALL;
+        if (have && !hd) {
+            const uint32_t stamp = cgcStamp[ycg];
+            const int sh = (kind == 0) ? 3 : 2;
+            need = 0;
+            for (int x = 0; x < xmax; ) {
+                const int e = x + 32 - ((a0 + x) & 31), last = (e < xmax ? e : xmax) - 1;
+                if ((int32_t)(mz_gv_chunk_gen[(s1 + x) >> 5] - stamp) > 0 || (kind == 1 && (int32_t)(mz_gv_chunk_gen[(s2 + x) >> 5] - stamp) > 0))
+                    need |= (2u << (last >> sh)) - (1u << (x >> sh));
+                x = e;
+            }
+            cgwChg = need;
         }
-    } else if (kind == 1) {
-        const int plB = (mode == 0x14) ? 0 : (mode == 0x15) ? 1 : (mode == 0x94) ? 2 : 3;
-        const int plT = (mode == 0x14) ? 1 : (mode == 0x15) ? 0 : (mode == 0x94) ? 3 : 2;
-        const uint16_t subB = (plB & 1) ? 0x2000 : 0x0000, subT = (plT & 1) ? 0x2000 : 0x0000;
-        const uint8_t mB = (plB == 0 || plB == 2) ? (r18 & 0x0F) : (r18 >> 4), mT = (plT == 0 || plT == 2) ? (r18 & 0x0F) : (r18 >> 4);
-        const uint8_t bB = (mB & 1) ? 0xFF : 0, rB = (mB & 2) ? 0xFF : 0, gB = (mB & 4) ? 0xFF : 0, iB = (mB & 8) ? 0xFF : 0;
-        const uint8_t bT = (mT & 1) ? 0xFF : 0, rT = (mT & 2) ? 0xFF : 0, gT = (mT & 4) ? 0xFF : 0, iT = (mT & 8) ? 0xFF : 0;
-        for (int x = 0; x < 40; x++) {
-            const uint16_t ad = CG_ADDR(x);
-            const uint16_t sb = (uint16_t)(((ad ^ subB) | ex) & 0x7FFF), st = (uint16_t)(((ad ^ subT) | ex) & 0x7FFF);
-            const uint8_t B0 = vram_b[sb] & bB, R0 = vram_r[sb] & rB, G0 = vram_g[sb] & gB, I0 = vram_i[sb] & iB;
-            const uint8_t B1 = vram_b[st] & bT, R1 = vram_r[st] & rT, G1 = vram_g[st] & gT, I1 = vram_i[st] & iT;
-            const uint8_t any = (uint8_t)(B1 | R1 | G1 | I1);
-            uint32_t bot = spreadD[B0 & 15] | (spreadD[R0 & 15] << 1) | (spreadD[G0 & 15] << 2) | (spreadD[I0 & 15] << 3);
-            uint32_t top = spreadD[B1 & 15] | (spreadD[R1 & 15] << 1) | (spreadD[G1 & 15] << 2) | (spreadD[I1 & 15] << 3);
-            uint32_t m = spreadD[any & 15] * 15u;
-            cgw[2 * x] = (top & m) | (bot & ~m);
-            bot = spreadD[B0 >> 4] | (spreadD[R0 >> 4] << 1) | (spreadD[G0 >> 4] << 2) | (spreadD[I0 >> 4] << 3);
-            top = spreadD[B1 >> 4] | (spreadD[R1 >> 4] << 1) | (spreadD[G1 >> 4] << 2) | (spreadD[I1 >> 4] << 3);
-            m = spreadD[any >> 4] * 15u;
-            cgw[2 * x + 1] = (top & m) | (bot & ~m);
-        }
-    } else if (kind == 2) {
-        for (int x = 0; x < 80; x++) {
-            const uint16_t src = CG_ADDR(x) & 0x7FFF;
-            cgw[x] = spreadL[vram_b[src]] | (spreadL[vram_r[src]] << 1) | (spreadL[vram_g[src]] << 2) | (spreadL[vram_i[src]] << 3);
-        }
+        nz = cgBuild(kind, w, need, s1, s2, r18) | (cgcNz[ycg] & ~need);
+        if (hd) { shiftRight(w, hd); nz = (nz | (nz << 1)) & MZ_GRP_ALL; }
     } else {
-        for (int x = 0; x < 80; x++) {
-            const uint16_t src = CG_ADDR(x), o = src & 0x3FFF;
-            const uint8_t B = (r18 & 1) ? ((src & 0x4000) ? vram_g[o] : vram_b[o]) : 0;
-            const uint8_t R = (r18 & 2) ? ((src & 0x4000) ? vram_i[o] : vram_r[o]) : 0;
-            cgw[x] = spreadL[B] | (spreadL[R] << 1);
+        uint16_t addr[80];
+        if (!linear) { uint16_t a = a0; for (int x = 0; x < xmax; x++) { addr[x] = a; a = addrStep(a, SAD1); } }
+#define CG_ADDR(x) (linear ? (uint16_t)(a0 + (x)) : addr[x])
+        if (kind == 0) {
+            const uint8_t mb = (r18 & 1) ? 0xFF : 0, mr = (r18 & 2) ? 0xFF : 0, mg = (r18 & 4) ? 0xFF : 0, mi = (r18 & 8) ? 0xFF : 0;
+            for (int x = 0; x < 80; x++) {
+                const uint16_t src = (uint16_t)(((CG_ADDR(x) ^ sub) | ex) & 0x7FFF);
+                w[x] = spreadL[vram_b[src] & mb] | (spreadL[vram_r[src] & mr] << 1) | (spreadL[vram_g[src] & mg] << 2) | (spreadL[vram_i[src] & mi] << 3);
+            }
+        } else if (kind == 1) {
+            const uint8_t mB = (mode == 0x14 || mode == 0x94) ? (r18 & 0x0F) : (r18 >> 4), mT = (mode == 0x14 || mode == 0x94) ? (r18 >> 4) : (r18 & 0x0F);
+            for (int x = 0; x < 40; x++) {
+                const uint16_t ad = CG_ADDR(x);
+                const uint16_t sb = (uint16_t)(((ad ^ sub) | ex) & 0x7FFF), st = (uint16_t)(((ad ^ sub ^ 0x2000) | ex) & 0x7FFF);
+                uint8_t v[4], any = 0;
+                const uint8_t *const pl[4] = { vram_b, vram_r, vram_g, vram_i };
+                for (int k = 0; k < 4; k++) { v[k] = (mT & (1 << k)) ? pl[k][st] : 0; any |= v[k]; }
+                for (int k = 0; k < 4; k++) if (mB & (1 << k)) v[k] |= pl[k][sb] & ~any;
+                w[2 * x] = spreadD[v[0] & 15] | (spreadD[v[1] & 15] << 1) | (spreadD[v[2] & 15] << 2) | (spreadD[v[3] & 15] << 3);
+                w[2 * x + 1] = spreadD[v[0] >> 4] | (spreadD[v[1] >> 4] << 1) | (spreadD[v[2] >> 4] << 2) | (spreadD[v[3] >> 4] << 3);
+            }
+        } else if (kind == 2) {
+            for (int x = 0; x < 80; x++) {
+                const uint16_t src = CG_ADDR(x) & 0x7FFF;
+                w[x] = spreadL[vram_b[src]] | (spreadL[vram_r[src]] << 1) | (spreadL[vram_g[src]] << 2) | (spreadL[vram_i[src]] << 3);
+            }
+        } else {
+            for (int x = 0; x < 80; x++) {
+                const uint16_t src = CG_ADDR(x), o = src & 0x3FFF;
+                const uint8_t B = (r18 & 1) ? ((src & 0x4000) ? vram_g[o] : vram_b[o]) : 0;
+                const uint8_t R = (r18 & 2) ? ((src & 0x4000) ? vram_i[o] : vram_r[o]) : 0;
+                w[x] = spreadL[B] | (spreadL[R] << 1);
+            }
         }
-    }
 #undef CG_ADDR
-    if (hd) shiftRight(cgw, hd);
-    cgwRow = ycg;
-    if (cacheable) {
-        memcpy(rowOwn[2 * ycg + 1], cgw, sizeof(cgw));
-        cgcValid[ycg] = true; cgcLayout[ycg] = cgl_gen; cgcSum[ycg] = gs;
+        if (hd) shiftRight(w, hd);
     }
+    cgwNz = nz;
+    if (cacheable) { cgcValid[ycg] = true; cgcLayout[ycg] = cgl_gen; cgcSum[ycg] = gs; cgcStamp[ycg] = mz_vram_gen; cgcNz[ycg] = (uint16_t)nz; }
     return false;
 }
 
@@ -1067,12 +1189,14 @@ static inline uint32_t txBlinkMask(int ch) {
     return txBlinkBits[ch];
 }
 
+static int txsLo, txsHi;
+static uint32_t txsVal, txsLayout, txsText, txsBlink;
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
-static uint32_t txLineSum(int r) {
+static uint32_t txLineSumRow(int r) {
     const int line = (textreg[0] & 0x10) ? 2 : 0;
     const int height = (textreg[0] & 0x10) ? 20 : 16;
     const int vd = (textreg[9] & 0x0F) << 1;
@@ -1085,8 +1209,10 @@ static uint32_t txLineSum(int r) {
     }
     const int SL = clampi((textreg[3] - 17) << 1, 0, 400), EL = clampi((textreg[5] - 17) << 1, 0, 400);
     const bool outV = (EL >= SL) ? (r < SL || r >= EL) : (r >= EL && r < SL);
+    txsLo = txsHi = 0;
     if (outV) return 1;
     if (i < 0) return 2;
+    if (EL >= SL) { txsLo = r - i < SL ? SL : r - i; txsHi = r - i + 16 > EL ? EL : r - i + 16; }
     uint32_t s = mz_pcg_gen;
     uint32_t blink = 0;
     int last = -1, last2 = -1;
@@ -1109,6 +1235,14 @@ static uint32_t txLineSum(int r) {
     }
     if (blink && blinkOn()) s ^= 0x165667B1u;
     return s;
+}
+static inline uint32_t txLineSum(int r) {
+    const uint32_t blink = blinkOn() ? 1 : 0;
+    if (r < txsLo || r >= txsHi || txsLayout != layout_gen || txsText != mz_text_gen || txsBlink != blink) {
+        txsVal = txLineSumRow(r);
+        txsLayout = layout_gen; txsText = mz_text_gen; txsBlink = blink;
+    }
+    return txsVal;
 }
 
 static uint8_t cgLut[256], frontLut[256], txtLutIn[256], txtLutOut[256];
@@ -1156,8 +1290,10 @@ static void rebuildLuts(const uint8_t *cgcol, uint32_t front, const uint8_t *txt
     lutValid = true;
 }
 
-static uint8_t colCg[16], colTxtc[9], colTxtOut[9];
+static struct { uint8_t cg[16], txtc[9], txtOut[9]; } colNow, colPrev;
+static uint8_t *const colCg = colNow.cg, *const colTxtc = colNow.txtc, *const colTxtOut = colNow.txtOut;
 static uint32_t colFront, colSig, colLayout, colColor;
+static uint32_t colGen, lutColGen;
 static bool colValid, colUse4096;
 #ifdef _MSC_VER
 __declspec(noinline)
@@ -1177,23 +1313,25 @@ static void updateColors() {
         colTxtc[0] = 0;
         for (int c = 1; c < 8; c++) colTxtc[c] = colCg[c + 8];
         colTxtc[8] = colCg[0];
-        memcpy(colTxtOut, colTxtc, sizeof(colTxtc));
+        memcpy(colTxtOut, colTxtc, 9);
         colTxtOut[8] = (uint8_t)dark;
     } else {
         colTxtc[0] = 0;
         for (int c = 1; c < 8; c++) colTxtc[c] = digital(c);
         colTxtc[8] = 0;
-        memcpy(colTxtOut, colTxtc, sizeof(colTxtc));
+        memcpy(colTxtOut, colTxtc, 9);
     }
     colTxtOut[0] = palette_reg[back16] & 0x0F;
     uint32_t sig = layout_gen * 0x9E3779B1u + front;
     for (int c = 0; c < 16; c++) sig = sig * 0x01000193u + colCg[c];
     for (int c = 0; c < 9; c++) sig = sig * 0x01000193u + (uint32_t)(colTxtc[c] | (colTxtOut[c] << 4));
+    if (!colValid || front != colFront || memcmp(&colNow, &colPrev, sizeof(colNow)) != 0) { colGen++; colPrev = colNow; }
     colFront = front; colSig = sig;
     colLayout = layout_gen; colColor = color_gen; colUse4096 = use4096; colValid = true;
 }
 
 static uint8_t out256[2][256], front256[256];
+static bool front256Any;
 static uint8_t back256Byte[2];
 static uint8_t txt256Lut[256];
 static uint32_t out256Layout, out256Color;
@@ -1213,12 +1351,14 @@ static uint8_t mask256() {
 static void build256Out() {
     const int bb = ((textreg[0x0B] & 7) << 5), br = ((textreg[0x0B] & 0x38) << 2), bg = (((textreg[0x0B] & 0xC0) >> 1) | ((textreg[0x0C] & 1) << 7));
     tile2x2(br, bg, bb, back256Byte);
+    front256Any = false;
     for (int c = 0; c < 256; c++) {
         const uint8_t hi = palette_reg[c >> 4];
         const uint8_t cc = (uint8_t)(((hi & 0x0F) << 4) | (c & 0x0F));
         if (cc == 0) { out256[0][c] = back256Byte[0]; out256[1][c] = back256Byte[1]; }
         else { out256[0][c] = tile256[cc][0]; out256[1][c] = tile256[cc][1]; }
         front256[c] = (hi & 0x10) ? 0xFF : 0x00;
+        if (hi & 0x10) front256Any = true;
     }
     const bool to64 = column80 ? !(textreg[0] & 1) : ((textreg[0] & 0x0C) != 0 && !(textreg[0] & 1));
     uint8_t nib[16] = { 0 };
@@ -1227,9 +1367,56 @@ static void build256Out() {
     out256Layout = layout_gen; out256Color = color_gen; out256Valid = true;
 }
 
-static void text64Words(int r, uint32_t *tw, uint32_t *mt) {
-    const uint8_t trans = (textreg[0] & 2) ? 8 : 0;
-    const int yl = r & 1;
+struct MzText2 { bool valid; uint32_t key, layout; int n; uint8_t x[40]; };
+static MzText2 text2;
+static uint32_t tw64[80], tm64[80];
+static uint32_t tm64Fill = 1, tm64Nz = MZ_GRP_ALL;
+static inline void cellPlanes(uint32_t src, int i, bool trans, uint32_t *q) {
+    const uint8_t *const tv = M.tvram + src;
+    const uint32_t t1 = tv[0], attr = tv[0x800], t2 = tv[0x1000];
+    const uint32_t sel = (t2 & 0xC0) | (attr & 0x38), ch = font_size ? t1 : (t1 & 0xFE);
+    const bool blink = (attr & 0x80) && blinkOn();
+    if (sel & 0x08) {
+        uint32_t a, b, c;
+        if (blink) a = b = c = (attr & 0x40) ? 0xFF : 0;
+        else {
+            const uint8_t *const p = M.pcg + 0x800 + (ch << 3) + i;
+            a = p[0]; b = p[0x800]; c = p[0x1000];
+            if (attr & 0x40) { a ^= 0xFF; b ^= 0xFF; c ^= 0xFF; }
+        }
+        q[0] = a; q[1] = b; q[2] = c; q[3] = trans ? (~(a | b | c)) & 0xFF : 0;
+        return;
+    }
+    const uint8_t *pat;
+    if (sel == 0x80 || sel == 0xC0) pat = ((sel == 0x80) ? M.kanji : M.kanji + 0x20000) + ((t2 & 0x3F) << 11);
+    else pat = M.pcg + ((sel == 0x00 || sel == 0x40) ? 0 : (sel & 0x30) == 0x10 ? 0x800 : (sel & 0x30) == 0x20 ? 0x1000 : 0x1800);
+    uint32_t p = blink ? 0 : pat[(ch << 3) + i];
+    if (attr & 0x40) p ^= 0xFF;
+    const uint32_t col = attr & 7;
+    q[0] = (col & 1) ? p : 0; q[1] = (col & 2) ? p : 0; q[2] = (col & 4) ? p : 0;
+    q[3] = (col ? 0 : p) | (trans ? (~p & 0xFF) : 0);
+}
+static inline bool cellBlank(uint32_t src) {
+    const uint8_t *const tv = M.tvram + src;
+    const uint32_t t1 = tv[0], attr = tv[0x800], t2 = tv[0x1000];
+    if (attr & 0xC0) return false;
+    const uint32_t sel = (t2 & 0xC0) | (attr & 0x38);
+    if (sel == 0x80 || sel == 0xC0) {
+        const uint32_t *q = (const uint32_t *)(((sel == 0x80) ? M.kanji : M.kanji + 0x20000) + ((t2 & 0x3F) << 11) + ((font_size ? t1 : (t1 & 0xFE)) << 3));
+        return !(q[0] | q[1]) && (font_size || !(q[2] | q[3]));
+    }
+    const uint32_t f = font_size ? pcgDots(t1) : pcgDots(t1 & 0xFE) | pcgDots(t1 | 1);
+    if (sel & 0x08) return !(f & 0x0E);
+    return !((f >> ((sel == 0x00 || sel == 0x40) ? 0 : (sel & 0x30) == 0x10 ? 1 : (sel & 0x30) == 0x20 ? 2 : 3)) & 1);
+}
+static void tm64Clear(uint32_t fill) {
+    uint32_t m = (fill == tm64Fill) ? tm64Nz : MZ_GRP_ALL;
+    for (int k = 0; m; m >>= 1, k += 8) if (m & 1) { grpFill(tw64 + k, 0); grpFill(tm64 + k, fill); }
+    tm64Fill = fill; tm64Nz = 0;
+}
+static void text64Words(int r, uint32_t ts) {
+    const bool trans = (textreg[0] & 2) != 0;
+    const uint8_t *const tile = txt64tile[r & 1];
     const uint32_t transM = trans ? 0xFFFFFFFFu : 0;
     const int line = (textreg[0] & 0x10) ? 2 : 0;
     const int height = (textreg[0] & 0x10) ? 20 : 16;
@@ -1243,32 +1430,43 @@ static void text64Words(int r, uint32_t *tw, uint32_t *mt) {
     }
     const int SL = clampi((textreg[3] - 17) << 1, 0, 400), EL = clampi((textreg[5] - 17) << 1, 0, 400);
     const bool outV = (EL >= SL) ? (r < SL || r >= EL) : (r >= EL && r < SL);
-    if (outV) { for (int g = 0; g < 80; g++) { tw[g] = 0; mt[g] = transM; } return; }
-    if (i < 0) { memset(tw, 0, 80 * sizeof(uint32_t)); memset(mt, 0, 80 * sizeof(uint32_t)); }
+    if (outV) { tm64Clear(transM); return; }
+    if (i < 0) tm64Clear(0);
     else {
-        for (int x = 0; x < 40; x++) {
-            uint32_t a[2], b[2];
-            cellWords((uint16_t)((start + c * 40 + x) & 0x7FF), i, trans, true, a);
-            cellWords((uint16_t)((start + 0x400 + c * 40 + x) & 0x7FF), i, trans, true, b);
-            for (int k = 0; k < 2; k++) {
-                uint32_t o = 0, m = 0;
-                for (int s = 0; s < 32; s += 4) {
-                    const uint32_t av = (a[k] >> s) & 15, bv = (b[k] >> s) & 15;
-                    const uint32_t v = ((av & 7) << 3) | (bv & 7);
-                    if (v) { o |= (uint32_t)((txt64tile[v][yl] >> (s & 4)) & 15) << s; m |= 15u << s; }
-                    else if ((av & 8) && (bv & 8)) m |= 15u << s;
-                }
-                tw[2 * x + k] = o; mt[2 * x + k] = m;
-            }
+        const uint32_t oa = start + c * 40, key = ts ^ (uint32_t)c * 0x85EBCA6Bu;
+        MzText2 &R = text2;
+        if (!R.valid || R.key != key || R.layout != layout_gen) {
+            R.valid = true; R.key = key; R.layout = layout_gen; R.n = 0;
+            for (int x = 0; x < 40; x++)
+                if (!cellBlank((oa + x) & 0x7FF) || !cellBlank((oa + 0x400 + x) & 0x7FF)) R.x[R.n++] = (uint8_t)x;
+        }
+        tm64Clear(transM);
+        for (int k = 0; k < R.n; k++) {
+            const int x = R.x[k];
+            uint32_t a[4], b[4];
+            cellPlanes((oa + x) & 0x7FF, i, trans, a);
+            cellPlanes((oa + 0x400 + x) & 0x7FF, i, trans, b);
+            const uint32_t any = a[0] | a[1] | a[2] | b[0] | b[1] | b[2], vis = any | (a[3] & b[3]);
+            if (!any && (vis == (transM & 0xFF))) continue;
+            tm64Nz |= 1u << (x >> 2);
+            uint32_t *const t = tw64 + 2 * x, *const m = tm64 + 2 * x;
+            const uint32_t L = spreadTB2[(b[0] >> 4) | (b[1] & 0xF0)] | (spreadTB2[(b[2] >> 4) | (a[0] & 0xF0)] << 2) | (spreadTB2[(a[1] >> 4) | (a[2] & 0xF0)] << 4);
+            const uint32_t H = spreadTB2[(b[0] & 15) | ((b[1] & 15) << 4)] | (spreadTB2[(b[2] & 15) | ((a[0] & 15) << 4)] << 2) | (spreadTB2[(a[1] & 15) | ((a[2] & 15) << 4)] << 4);
+            t[0] = L ? lut4(tile, L) : 0;
+            t[1] = H ? lut4(tile, H) : 0;
+            m[0] = spreadTB2[vis >> 4] * 255u;
+            m[1] = spreadTB2[vis & 15] * 255u;
         }
     }
     const int SC = clampi((textreg[7] & 0x7F) - 8, 0, 80), EC = clampi((textreg[8] & 0x7F) - 8, 0, 80);
     if (EC >= SC) {
-        for (int g = 0; g < SC; g++) { tw[g] = 0; mt[g] = transM; }
-        for (int g = EC; g < 80; g++) { tw[g] = 0; mt[g] = transM; }
-    } else for (int g = EC; g < SC; g++) { tw[g] = 0; mt[g] = transM; }
+        for (int g = 0; g < SC; g++) { tw64[g] = 0; tm64[g] = transM; }
+        for (int g = EC; g < 80; g++) { tw64[g] = 0; tm64[g] = transM; }
+        if (transM != tm64Fill && (SC > 0 || EC < 80)) tm64Nz = MZ_GRP_ALL;
+    } else { for (int g = EC; g < SC; g++) { tw64[g] = 0; tm64[g] = transM; } if (transM != tm64Fill) tm64Nz = MZ_GRP_ALL; }
 }
 
+static void lcRow256(int y);
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
@@ -1280,19 +1478,23 @@ static int render256(int y, uint8_t *dst) {
     if (!use256) { use256 = true; mz_palette_gen++; }
     if (!out256Valid || out256Layout != layout_gen || out256Color != color_gen) build256Out();
     const uint32_t gs = gvLineSum(y), ts = txLineSum(y);
-    const uint32_t sig = mixWord(mixWord(mixWord(0x2560A11Du ^ layout_gen, color_gen), gs), ts);
+    const uint32_t sig = mixWord(mixWord(mixWord(mixWord(0x2560A11Du, layout_gen), color_gen), gs), ts);
     if (lineValid[y] && lineSig[y] == sig) return 2;
     lineSig[y] = sig; lineValid[y] = true;
     copyY = -1;
-    static uint32_t tw[80], tm[80];
-    if (!column80 && (textreg[0] & 0x0C) == 0x00) text64Words(y, tw, tm);
+    lcRow256(y);
+    const uint32_t *tw = tw64, *tm = tm64;
+    static uint32_t twB[80], tmB[80];
+    if (!column80 && (textreg[0] & 0x0C) == 0x00) text64Words(y, ts);
     else {
         textWords(y, ts);
-        for (int g = 0; g < 80; g++) { tw[g] = lut4(txt256Lut, txw[g]); tm[g] = nz4(txw[g]); }
+        for (int g = 0; g < 80; g++) { const uint32_t t = txw[g]; if (t) { twB[g] = lut4(txt256Lut, t); tmB[g] = nz4(t); } else twB[g] = tmB[g] = 0; }
+        tw = twB; tm = tmB;
     }
     const bool row400 = (mode == 0x19 || mode == 0x99);
     const int ycg = row400 ? y : (y >> 1);
-    static uint8_t col[320 + 8];
+    static uint32_t colW[82];
+    uint8_t *const col = (uint8_t *)colW;
     static int colRow = -1;
     static uint32_t colLayout, colSum;
     if (ycg != colRow || layout_gen != colLayout || gs != colSum) {
@@ -1303,18 +1505,36 @@ static int render256(int y, uint8_t *dst) {
         const uint16_t ex = (uint16_t)((mode & 0x80) << 7);
         const uint8_t m = mask256();
         const int sh0 = hd >> 1;
-        memset(col, 0, sh0);
-        for (int x = 0; x < 40; x++) {
-            const uint16_t s1 = (uint16_t)(addr[x] | ex) & 0x7FFF, s2 = (uint16_t)((addr[x] ^ 0x2000) | ex) & 0x7FFF;
-            const uint32_t lo = spreadL[(m & 0x10) ? vram_b[s2] : 0] | (spreadL[(m & 0x20) ? vram_r[s2] : 0] << 1) |
-                                (spreadL[(m & 0x40) ? vram_g[s2] : 0] << 2) | (spreadL[(m & 0x80) ? vram_i[s2] : 0] << 3);
-            const uint32_t hi = spreadL[(m & 0x01) ? vram_b[s1] : 0] | (spreadL[(m & 0x02) ? vram_r[s1] : 0] << 1) |
-                                (spreadL[(m & 0x04) ? vram_g[s1] : 0] << 2) | (spreadL[(m & 0x08) ? vram_i[s1] : 0] << 3);
-            const int p = x * 8 + sh0;
-            if (p >= 320) break;
-            for (int k = 0; k < 8; k++) {
-                const int s = (k >> 1) * 8 + ((k & 1) ? 0 : 4);
-                col[p + k] = (uint8_t)((((hi >> s) & 15) << 4) | ((lo >> s) & 15));
+        const uint16_t a1 = (uint16_t)(addr[0] | ex) & 0x7FFF, a2 = (uint16_t)((addr[0] ^ 0x2000) | ex) & 0x7FFF;
+        if (!sh0 && !(a1 & 3) && addr[39] == (uint16_t)(addr[0] + 39) && !((addr[0] ^ addr[39]) & 0x6000)) {
+            const uint32_t k = 0x0F0F0F0Fu;
+            uint32_t *w = colW;
+            for (int x = 0; x < 40; x += 4, w += 8) {
+                const uint32_t b1 = GV32(vram_b, a1 + x) & CG_MASK(m, 0x01), r1 = GV32(vram_r, a1 + x) & CG_MASK(m, 0x02), g1 = GV32(vram_g, a1 + x) & CG_MASK(m, 0x04), i1 = GV32(vram_i, a1 + x) & CG_MASK(m, 0x08);
+                const uint32_t b2 = GV32(vram_b, a2 + x) & CG_MASK(m, 0x10), r2 = GV32(vram_r, a2 + x) & CG_MASK(m, 0x20), g2 = GV32(vram_g, a2 + x) & CG_MASK(m, 0x40), i2 = GV32(vram_i, a2 + x) & CG_MASK(m, 0x80);
+                if (!(b1 | r1 | g1 | i1 | b2 | r2 | g2 | i2)) { grpFill(w, 0); continue; }
+                uint32_t p0 = (b2 & k) | ((r2 & k) << 4), p1 = (g2 & k) | ((i2 & k) << 4), p2 = (b1 & k) | ((r1 & k) << 4), p3 = (g1 & k) | ((i1 & k) << 4);
+                uint32_t q0 = ((b2 >> 4) & k) | (r2 & ~k), q1 = ((g2 >> 4) & k) | (i2 & ~k), q2 = ((b1 >> 4) & k) | (r1 & ~k), q3 = ((g1 >> 4) & k) | (i1 & ~k);
+                for (int c = 0; c < 8; c += 2) {
+                    w[c] = spreadB2[p0 & 255] | (spreadB2[p1 & 255] << 2) | (spreadB2[p2 & 255] << 4) | (spreadB2[p3 & 255] << 6);
+                    w[c + 1] = spreadB2[q0 & 255] | (spreadB2[q1 & 255] << 2) | (spreadB2[q2 & 255] << 4) | (spreadB2[q3 & 255] << 6);
+                    p0 >>= 8; p1 >>= 8; p2 >>= 8; p3 >>= 8; q0 >>= 8; q1 >>= 8; q2 >>= 8; q3 >>= 8;
+                }
+            }
+        } else {
+            memset(col, 0, sh0);
+            for (int x = 0; x < 40; x++) {
+                const uint16_t s1 = (uint16_t)(addr[x] | ex) & 0x7FFF, s2 = (uint16_t)((addr[x] ^ 0x2000) | ex) & 0x7FFF;
+                const uint32_t lo = spreadL[(m & 0x10) ? vram_b[s2] : 0] | (spreadL[(m & 0x20) ? vram_r[s2] : 0] << 1) |
+                                    (spreadL[(m & 0x40) ? vram_g[s2] : 0] << 2) | (spreadL[(m & 0x80) ? vram_i[s2] : 0] << 3);
+                const uint32_t hi = spreadL[(m & 0x01) ? vram_b[s1] : 0] | (spreadL[(m & 0x02) ? vram_r[s1] : 0] << 1) |
+                                    (spreadL[(m & 0x04) ? vram_g[s1] : 0] << 2) | (spreadL[(m & 0x08) ? vram_i[s1] : 0] << 3);
+                const int p = x * 8 + sh0;
+                if (p >= 320) break;
+                for (int k = 0; k < 8; k++) {
+                    const int s = (k >> 1) * 8 + ((k & 1) ? 0 : 4);
+                    col[p + k] = (uint8_t)((((hi >> s) & 15) << 4) | ((lo >> s) & 15));
+                }
             }
         }
     }
@@ -1325,17 +1545,22 @@ static int render256(int y, uint8_t *dst) {
     const bool inV = (y >= vs && y < ve);
     const int gHs = inV ? (hs >> 3) : 80, gHe = inV ? (he >> 3) : 80;
     const int par = y & 1;
-    const uint8_t *const ob = out256[par];
     const uint32_t backW = back256Byte[par] * 0x01010101u;
     uint32_t *d = (uint32_t *)dst;
-    for (int g = 0; g < 80; g++) {
-        uint32_t mt = tm[g];
-        if (g < gHs || g >= gHe) { d[g] = (backW & ~mt) | (tw[g] & mt); continue; }
-        const uint8_t *c4 = col + 4 * g;
-        const uint32_t cw = (uint32_t)ob[c4[0]] | ((uint32_t)ob[c4[1]] << 8) | ((uint32_t)ob[c4[2]] << 16) | ((uint32_t)ob[c4[3]] << 24);
-        const uint32_t fw = (uint32_t)front256[c4[0]] | ((uint32_t)front256[c4[1]] << 8) | ((uint32_t)front256[c4[2]] << 16) | ((uint32_t)front256[c4[3]] << 24);
-        mt &= ~fw;
-        d[g] = (cw & ~mt) | (tw[g] & mt);
+    for (int g = 0; g < 80; g++) if (g < gHs || g >= gHe) d[g] = (backW & ~tm[g]) | (tw[g] & tm[g]);
+    if (gHs < gHe) {
+        const uint8_t *const ob = out256[par];
+        const uint32_t *cw = colW + gHs;
+        tw += gHs; tm += gHs; d += gHs;
+        uint32_t pc = colW[gHs], pd = lut4(ob, pc);
+        for (int n = gHe - gHs; n; n--) {
+            const uint32_t c = *cw++;
+            uint32_t m = *tm++;
+            if (c != pc) { pc = c; pd = lut4(ob, c); }
+            if (!m) { *d++ = pd; tw++; continue; }
+            if (front256Any) m &= ~lut4(front256, c);
+            *d++ = (pd & ~m) | (*tw++ & m);
+        }
     }
     return 1;
 }
@@ -1348,48 +1573,89 @@ static inline uint32_t lineSigFast(int y, uint32_t &gs, uint32_t &ts) {
     return (colSig * 0x01000193u + gs) * 0x01000193u + ts;
 }
 
+static void MZ_FAST composeGroups(uint32_t *d, uint32_t groups, uint32_t front) {
+    const uint32_t *cw = cgwp, *tw = txw;
+    const bool hidden = (front == 0xFFFF);
+    const bool cgOnly = hidden || txwT == 0;
+    uint32_t nzc = cgwNz, nzt = hidden ? 0 : txwNz;
+    const uint32_t e0 = txt0Lut[txwT & 255] * 0x01010101u;
+    for (; groups; groups >>= 1, nzc >>= 1, nzt >>= 1, cw += 8, tw += 8, d += 8) {
+        if (!(groups & 1)) continue;
+        if (!(nzc & 1)) {
+            if (!(nzt & 1)) { grpFill(d, e0); continue; }
+            uint32_t pt = txwT, pd = e0;
+            for (int j = 0; j < 8; j++) {
+                const uint32_t t = tw[j];
+                if (t != pt) { pt = t; pd = lut4(txt0Lut, t); }
+                d[j] = pd;
+            }
+        } else if (cgOnly && !(nzt & 1)) {
+            if (cgIdent) { d[0] = cw[0]; d[1] = cw[1]; d[2] = cw[2]; d[3] = cw[3]; d[4] = cw[4]; d[5] = cw[5]; d[6] = cw[6]; d[7] = cw[7]; continue; }
+            uint32_t pc = 0, pd = e0;
+            for (int j = 0; j < 8; j++) {
+                const uint32_t c = cw[j];
+                if (c != pc) { pc = c; pd = lut4(cgLut, c); }
+                d[j] = pd;
+            }
+        } else {
+            uint32_t pc = 0, pt = txwT, pd = e0;
+            for (int j = 0; j < 8; j++) {
+                const uint32_t ci = cw[j], t = tw[j];
+                if (ci != pc || t != pt) {
+                    pc = ci; pt = t;
+                    if (!ci) pd = lut4(txt0Lut, t);
+                    else {
+                        pd = cgIdent ? ci : lut4(cgLut, ci);
+                        if (t) {
+                            uint32_t m = nz4(t);
+                            if (front) m &= ~lut4(frontLut, ci);
+                            if (m) pd = (pd & ~m) | (lut4(txtLutIn, t) & m);
+                        }
+                    }
+                }
+                d[j] = pd;
+            }
+        }
+    }
+}
+static uint32_t lcLayout[MZ_SCREEN_H / 2], lcText[MZ_SCREEN_H / 2], lcLut[MZ_SCREEN_H / 2];
+static void lcRow256(int y) { lcLayout[y >> 1] = 0; }
+
 static int MZ_FAST renderFast(int y, uint8_t *dst) {
     const uint8_t mode = cgreg[0x0E];
     if (mode == 0x1D || mode == 0x9D || mode == 0x19 || mode == 0x99) return render256(y, dst);
+    uint32_t gs, ts;
+    const uint32_t sig = lineSigFast(y, gs, ts);
+    if (lineValid[y] && lineSig[y] == sig) return 2;
+    const bool wasValid = lineValid[y];
+    lineSig[y] = sig; lineValid[y] = true;
+    const uint32_t front = colFront;
     const bool row400 = (mode == 0x03 || mode == 0x93);
     const int vs = (GDEVS <= GDEVE) ? GDEVS * (row400 ? 1 : 2) : 0;
     const int ve = (GDEVS <= GDEVE) ? GDEVE * (row400 ? 1 : 2) : 400;
     const int hs = (GDEHS <= GDEHE && GDEHS < 80) ? (GDEHS << 3) : 0;
     const int he = (GDEHS <= GDEHE && GDEHE < 80) ? (GDEHE << 3) : 640;
     const bool inV = (y >= vs && y < ve);
-    uint32_t gs, ts;
-    const uint32_t sig = lineSigFast(y, gs, ts);
-    const uint8_t *const cgcol = colCg, *const txtc = colTxtc, *const txtOut = colTxtOut;
-    const uint32_t front = colFront;
-    if (lineValid[y] && lineSig[y] == sig) return 2;
-    lineSig[y] = sig; lineValid[y] = true;
     const bool cgSame = cgWords(y, gs);
     const bool txSame = textWords(y, ts);
-    const bool lutSame = lutValid && memcmp(cgcol, lutCg, 16) == 0 && front == lutFront &&
-                         memcmp(txtc, lutTxtc, 9) == 0 && memcmp(txtOut, lutTxtOut, 9) == 0;
-    if (!lutSame) rebuildLuts(cgcol, front, txtc, txtOut);
+    const bool lutSame = lutValid && lutColGen == colGen;
+    if (!lutSame) { rebuildLuts(colCg, front, colTxtc, colTxtOut); lutColGen = colGen; }
     const int gHs = inV ? (hs >> 3) : 80, gHe = inV ? (he >> 3) : 80;
     const bool copy = cgSame && txSame && lutSame && copyY == y - 1 && copyFrame == mz_frame_count && gHs == copyHs && gHe == copyHe;
     copyY = y; copyFrame = mz_frame_count; copyHs = gHs; copyHe = gHe;
+    const int r = y >> 1;
+    const bool full = (gHs == 0 && gHe == 80);
+    const bool keep = !(y & 1) && cgwp == (const uint32_t *)rowOwn[y + 1];
+    uint32_t groups = MZ_GRP_ALL;
+    if (keep && full && wasValid && lcLayout[r] == layout_gen && lcText[r] == ts && lcLut[r] == colGen) groups = cgwChg;
+    if (!(y & 1)) { lcLayout[r] = (keep && full) ? layout_gen : 0; lcText[r] = ts; lcLut[r] = colGen; }
     if (copy) { memcpy(dst, mz_rows[y - 1], MZ_SCREEN_W / 2); return 1; }
-    uint32_t *d = (uint32_t *)dst;
-    int g = 0;
-    for (; g < gHs; g++) d[g] = lut4(txtLutOut, txw[g]);
-    if (front == 0xFFFF) {
-        for (; g < gHe; g++) d[g] = cgIdent ? cgw[g] : lut4(cgLut, cgw[g]);
-    } else {
-        for (; g < gHe; g++) {
-            const uint32_t ci = cgw[g], t = txw[g];
-            if (t) {
-                if (!ci) { d[g] = lut4(txt0Lut, t); continue; }
-                const uint32_t c = cgIdent ? ci : lut4(cgLut, ci);
-                uint32_t m = nz4(t);
-                if (front) m &= ~lut4(frontLut, ci);
-                d[g] = (c & ~m) | (lut4(txtLutIn, t) & m);
-            } else d[g] = cgIdent ? ci : lut4(cgLut, ci);
-        }
+    uint32_t *const d = (uint32_t *)dst;
+    if (gHs < gHe) composeGroups(d, groups, front);
+    if (!full) {
+        for (int g = 0; g < gHs; g++) d[g] = lut4(txtLutOut, txw[g]);
+        for (int g = gHe; g < 80; g++) d[g] = lut4(txtLutOut, txw[g]);
     }
-    for (; g < 80; g++) d[g] = lut4(txtLutOut, txw[g]);
     return 1;
 }
 
@@ -1401,11 +1667,14 @@ static void rowsTake() {
     for (int y = 0; y < MZ_SCREEN_H; y++) rowOwn[y] = mz_rows[y];
     memset(rowShared, 0, sizeof(rowShared));
     memset(cgcValid, 0, sizeof(cgcValid));
+    cgwp = cgw; cgwRow = -1;
+    memset(lcLayout, 0, sizeof(lcLayout));
     pairY = -1;
 }
 
 void mzVideoUnshareAll() {
     if (!mz_rows || rowTab != mz_rows) return;
+    cgwp = cgw; cgwRow = -1;
     for (int r = 0; r < MZ_SCREEN_H / 2; r++) {
         if (!rowShared[r]) continue;
         const int y = 2 * r + 1;
@@ -1424,6 +1693,7 @@ static void MZ_FAST drawLine(int y, uint8_t *dst) {
         const uint32_t sig = layout_gen * 0x9E3779B1u ^ 0x5BD1E995u;
         if (lineValid[y] && lineSig[y] == sig) return;
         lineSig[y] = sig; lineValid[y] = true;
+        lcLayout[y >> 1] = 0;
         memset(dst, 0, MZ_SCREEN_W / 2);
         return;
     }
@@ -1436,6 +1706,7 @@ static void MZ_FAST drawLine(int y, uint8_t *dst) {
     if (r == 2) return;
     if (r == 1) return;
     lineValid[y] = false;
+    lcLayout[y >> 1] = 0;
     renderGeneric(y, dst);
 }
 
@@ -1457,6 +1728,7 @@ void MZ_FAST mzRenderLine(int y) {
         if (rowShared[r]) {
             rowShared[r] = false;
             cgcValid[r] = false;
+            if (cgwp == (const uint32_t *)dst) { memcpy(cgw, dst, sizeof(cgw)); cgwp = cgw; }
             lineValid[y] = false;
             drawLine(y, dst);
             mz_rows[y] = dst;

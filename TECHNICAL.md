@@ -14,6 +14,8 @@
   - Only the lines whose content changed since they were last drawn are drawn again (the VRAM, text and PCG writes, the display registers and the colours are tracked for each line). A frame in which nothing on the screen changed is not drawn at all.
   - Lines are drawn 8 dots at a time, and the graphics / text of the previous line are reused when they are the same. When a line would come out exactly the same as the line above (200-line graphics and doubled 8-line characters), the line above is copied instead of being drawn.
   - When only the text of a line changed, that line of text is built first, and the line is not drawn again if it comes out the same (characters and PCG often change without changing a given line). For each row of text, the characters that can show dots are listed once, and only those are built on each line.
+  - Graphics lines are kept in blocks of 64 dots, and only the blocks whose VRAM changed are converted again.
+  - The Z80 keeps its program counter as a memory pointer, loops that only wait are fast-forwarded with the same result, and the timers (8253, YM2203) are only calculated when the software reads them.
   - When a frame runs late, its drawing is skipped (never two frames in a row), so the software keeps the real machine's speed.
 
 ## Keyboard, mouse and joystick
@@ -64,6 +66,8 @@
   - 前に描いたときから中身が変わったラインだけを描き直します（VRAM・テキスト・PCG の書き換え、表示のレジスタ、色をラインごとに見ています）。画面が何も変わっていないフレームは描きません。
   - ラインは 8 ドットずつまとめて描き、前のラインと同じグラフィック・テキストは作り直しません。すぐ上のラインとまったく同じになるライン（200 ラインのグラフィックと、8 ラインの文字を 2 倍にしたテキスト）は、描かずに上のラインを写します。
   - テキストだけが変わったラインは、先にそのラインの文字を作り、前と同じ絵なら描き直しません（文字や PCG が変わっても、そのラインの絵は同じことが多いため）。文字の行ごとに、点が出うる文字の一覧を 1 回だけ作り、毎ラインその文字だけを作ります。
+  - グラフィックのラインは 64 ドットの塊ごとに作り置きし、VRAM が変わった塊だけを作り直します。
+  - Z80 はプログラムカウンタをメモリのポインタで持ち、待つだけのループは結果が変わらない範囲で早送りします。タイマー（8253・YM2203）はソフトが読むときにまとめて計算します。
   - フレームが遅れたときはそのフレームの描画を飛ばすので（2 フレーム続けては飛ばさない）、ソフトは実機の速さで動きます。
 
 ## キーボード・マウス・ジョイスティック

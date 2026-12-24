@@ -604,6 +604,7 @@ static void updateKeyboard() {
         else {
           swapDisk(d);
           memset(hostDown, 0, sizeof(hostDown));
+          held = isShift = false;
         }
       } else if (isBreak) held = false;
       isBreak = false; isE0 = false;
@@ -1129,8 +1130,6 @@ static void vgaWaitFrame(int64_t frameStart) {
 void cpuTask(void *pvParameters) {
   const int64_t frameTimeUs = MZ_FRAME_US;
   int64_t nextFrameTime = esp_timer_get_time();
-  uint32_t msAcc = 0;
-  int cpuDebt = 0;
   bool renderSkipped = false;
   bool gaveUp = false;
   bool noWait = false, prevNoWait = false;
@@ -1138,8 +1137,8 @@ void cpuTask(void *pvParameters) {
   bool drawnBlink = false;
 
 #ifdef USE_SERIAL_DEBUG
-  int64_t dbgMin = INT64_MAX, dbgMax = 0, dbgSum = 0, dbgWinStart = 0, dbgIdle = 0;
-  int dbgOverBudget = 0, dbgFrameCnt = 0;
+  int64_t dbgMin = INT64_MAX, dbgMax = 0, dbgSum = 0, dbgWinStart = 0, dbgIdle = 0, dbgDrawnSum = 0, dbgDrawnMax = 0;
+  int dbgOverBudget = 0, dbgFrameCnt = 0, dbgDrawn = 0, dbgLate = 0, dbgSame = 0;
 #endif
 
   while (1) {
@@ -1170,32 +1169,26 @@ void cpuTask(void *pvParameters) {
     if (!mz_render_skip) { drawnGen = mz_vram_gen; drawnBlink = blink; }
     renderSkipped = late;
     nextFrameTime += frameTimeUs;
-    for (int i = 0; i < MZ_LINES_FRAME; i++) {
-      mzLineStart(i);
-      const int cyc = mz_cyc_line;
-      const int run = cyc - cpuDebt;
-      if (run > 0) cpuDebt = -mzZ80Run(&mz_cpu, run); else cpuDebt = -run;
-      if (mzIrqPending() && mz_cpu.iff1) z80core_int(&mz_cpu, mzIrqAck());
-      mzLineEnd(i);
-      opnEmuClock += cyc;
-      msAcc += cyc;
-      while (msAcc >= 6000) { msAcc -= 6000; mzFdcTick1ms(); }
-      if (i == MZ_SCREEN_H) frameReady = true;
-    }
+    mzRunFrame(&opnEmuClock, &frameReady);
 #ifdef USE_SERIAL_DEBUG
     int64_t elapsed = esp_timer_get_time() - frameStart;
     if (elapsed < dbgMin) dbgMin = elapsed;
     if (elapsed > dbgMax) dbgMax = elapsed;
     dbgSum += elapsed;
     if (elapsed > frameTimeUs) dbgOverBudget++;
+    if (!mz_render_skip) { dbgDrawn++; dbgDrawnSum += elapsed; if (elapsed > dbgDrawnMax) dbgDrawnMax = elapsed; }
+    else if (late) dbgLate++; else dbgSame++;
     if (++dbgFrameCnt >= 300) {
       const int64_t wall = esp_timer_get_time() - dbgWinStart;
       Serial.printf("SPEED: %d%% of real | frame us min=%lld max=%lld avg=%lld over=%d/%d (budget %lld) | idle avg=%lldus\n",
                     (int)((int64_t)dbgFrameCnt * frameTimeUs * 100 / (wall > 0 ? wall : 1)),
                     (long long)dbgMin, (long long)dbgMax, (long long)(dbgSum / dbgFrameCnt), dbgOverBudget, dbgFrameCnt,
                     (long long)frameTimeUs, (long long)(dbgIdle / dbgFrameCnt));
-      dbgMin = INT64_MAX; dbgMax = dbgSum = dbgIdle = 0;
-      dbgOverBudget = dbgFrameCnt = 0;
+      Serial.printf("DRAWN: %d frames (%.1f fps) avg=%lldus max=%lldus | same=%d late=%d\n", dbgDrawn,
+                    dbgDrawn * 1000000.0 / (wall > 0 ? wall : 1), (long long)(dbgDrawn ? dbgDrawnSum / dbgDrawn : 0),
+                    (long long)dbgDrawnMax, dbgSame, dbgLate);
+      dbgMin = INT64_MAX; dbgMax = dbgSum = dbgIdle = dbgDrawnSum = dbgDrawnMax = 0;
+      dbgOverBudget = dbgFrameCnt = dbgDrawn = dbgLate = dbgSame = 0;
     }
 #endif
 
@@ -1270,7 +1263,7 @@ void setup() {
   if (!M.tvram) M.tvram = (uint8_t *)ps_malloc(0x1800);
   if (!M.pcg) M.pcg = (uint8_t *)ps_malloc(0x2000);
   M.ram   = (uint8_t *)ps_malloc(0x40000);
-  M.vram  = (uint8_t *)ps_malloc(MZ_VRAM_SIZE);
+  M.vram  = (uint8_t *)heap_caps_aligned_alloc(32, MZ_VRAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   M.ipl   = (uint8_t *)ps_malloc(0x8000);
   M.kanji = (uint8_t *)ps_malloc(0x40000);
   M.dic   = (uint8_t *)ps_malloc(0x40000);

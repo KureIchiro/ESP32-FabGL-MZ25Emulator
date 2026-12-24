@@ -10,6 +10,7 @@
 #include "ym2203.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 z80_t mz_cpu;
 MzMem M;
@@ -67,6 +68,7 @@ static void setMap(int b, uint8_t data) {
     page[b] = data;
     page_type[b] = (uint8_t)type;
     page_wait[b] = (uint8_t)wait;
+    mz_cpu.map_changed = 1;
 }
 static void setMapNext(uint8_t data) { setMap(bank_sel, data); bank_sel = (bank_sel + 1) & 7; }
 
@@ -113,7 +115,7 @@ static MZ_ALWAYS_INLINE void mzWrSlowBody(uint16_t A, uint8_t V) {
         case PT_TVRAM: if (ofs < 0x1800 && M.tvram[ofs] != V) { M.tvram[ofs] = V; mzMarkText((uint16_t)ofs); } break;
         case PT_PCG:
             if ((kanji_bank & 0x80) && ofs < 0x800) break;
-            if (M.pcg[ofs] != V) { M.pcg[ofs] = V; mzMarkPcg(); }
+            if (M.pcg[ofs] != V) { M.pcg[ofs] = V; mzMarkPcg((uint16_t)ofs); }
             break;
     }
 }
@@ -122,6 +124,8 @@ extern "C" void MZ_FAST MzWrSlow(uint16_t A, uint8_t V) { mzWrSlowBody(A, V); }
 struct IrqCh { bool enb, req, inService; uint8_t vector; };
 static IrqCh irqc[4];
 static uint8_t irqc_select;
+static uint8_t irq_dirty = 1;
+static bool irq_any;
 
 struct PioPort {
     uint8_t mode, dir, mask, ctrl1, vector, wreg, rreg;
@@ -145,6 +149,7 @@ bool MZ_FAST mzIrqPending() {
 }
 
 uint8_t MZ_FAST mzIrqAck() {
+    irq_dirty = 1;
     for (int ch = 0; ch < 2; ch++) {
         if (pio[ch].inService) return 0xFF;
         if (pio[ch].enb && pio[ch].req) { pio[ch].req = false; pio[ch].inService = true; return pio[ch].vector; }
@@ -158,20 +163,29 @@ uint8_t MZ_FAST mzIrqAck() {
     return 0xFF;
 }
 
-extern "C" int MZ_FAST mzIrqTake(void) { return mzIrqPending() ? mzIrqAck() : -1; }
+static inline bool irqWaiting() {
+    if (irq_dirty | mz_sio_irq) { irq_dirty = 0; irq_any = mzIrqPending(); }
+#ifdef _MSC_VER
+    if (irq_any != mzIrqPending()) { printf("irq_dirty missed\n"); abort(); }
+#endif
+    return irq_any;
+}
+extern "C" int MZ_FAST mzIrqTake(void) { return irqWaiting() ? mzIrqAck() : -1; }
 
 extern "C" void mzReti(void) {
+    irq_dirty = 1;
     for (int ch = 0; ch < 2; ch++) if (pio[ch].inService) { pio[ch].inService = false; return; }
     if (mz_sio_irq & 2) { mzSioReti(); return; }
     for (int ch = 0; ch < 4; ch++) if (irqc[ch].inService) { irqc[ch].inService = false; return; }
 }
 
 static bool irq_line[4];
-static void irqSignal(int ch, bool on) {
-    if (on != irq_line[ch]) { irq_line[ch] = on; irqc[ch].req = on; }
+static inline void irqSignal(int ch, bool on) {
+    if (on != irq_line[ch]) { irq_line[ch] = on; irqc[ch].req = on; irq_dirty = 1; }
 }
 
 static void pioCheckMode3(int ch) {
+    irq_dirty = 1;
     PioPort &p = pio[ch];
     const uint8_t mask = (uint8_t)~p.mask;
     uint8_t val = (uint8_t)(((p.rreg & p.dir) | (p.wreg & ~p.dir)) & mask);
@@ -186,6 +200,7 @@ static void pioCheckMode3(int ch) {
 static uint8_t key_column;
 static uint8_t key_val = 0xFF;
 static void keyUpdate() {
+    irq_dirty = 1;
     uint8_t v = 0xFF;
     if (key_column & 0x10) {
         int c = key_column & 0x0F;
@@ -207,6 +222,7 @@ static void pioPortAOut(uint8_t v) {
 }
 
 static void pioWrite(int addr, uint8_t data) {
+    irq_dirty = 1;
     const int ch = (addr >> 1) & 1;
     PioPort &p = pio[ch];
     if (!(addr & 1)) {
@@ -407,7 +423,32 @@ static void pitReset() {
         c.gate = true; c.count = 0x10000; c.ctrl = 0x34; c.mode = 3; c.nullCount = true;
     }
 }
-static uint32_t pit_acc;
+static uint32_t pit_pend, pit_due;
+static uint32_t pitSilent() {
+    const PitCh &c = pit[0];
+    if (!c.start) return 0x100000;
+    if (c.delay > 0) return 0;
+    int32_t n;
+    if (c.mode == 3) {
+        const int32_t half = PIT_COUNT_VALUE(c) >> 1;
+        if (c.prevOut) n = c.count - half - 1;
+        else n = (c.count - 1 > half) ? 0 : c.count - 1;
+    } else n = c.count - 2;
+    return n > 0 ? (uint32_t)n : 0;
+}
+static void pitPlan() { pit_due = (pitSilent() + 1) * 192; }
+static void pitSync() {
+    uint32_t n = pit_pend / 192;
+    pit_pend -= n * 192;
+    while (n) {
+        uint32_t k = pitSilent();
+        if (k >= n) k = n;
+        if (pit[0].start) pit[0].count -= (int32_t)k;
+        n -= k;
+        if (n) { pitInputClock(0, 1); n--; }
+    }
+    pitPlan();
+}
 
 static uint8_t rtc_regs[16], rtc_time[13];
 static struct { int year, mon, day, wday, hour, min, sec; } rtc_now = { 2026, 10, 29, 4, 12, 0, 0 };
@@ -486,7 +527,13 @@ static uint8_t rtcReadReg(int reg) {
 static uint8_t opn_addr, opn_regs[256];
 static bool opn_porta_set;
 static Ym2203Timer opn_timer;
-static uint32_t opn_us16_acc;
+static uint32_t opn_cyc_pend, opn_us16_rem;
+static void MZ_FAST opnTimerSync() {
+    const uint32_t a = opn_us16_rem + opn_cyc_pend * 16, us16 = a / 6;
+    opn_us16_rem = a - us16 * 6; opn_cyc_pend = 0;
+    if (us16) ym2203TimerAdvance(opn_timer, us16);
+}
+
 static uint32_t frame_cyc;
 uint32_t mzOpnClock() { return frame_cyc + (uint32_t)mzLineCycle(); }
 
@@ -495,8 +542,7 @@ static void opnWrite(uint8_t val) {
     const uint8_t reg = opn_addr;
     const uint8_t prev = opn_regs[reg];
     opn_regs[reg] = val;
-    if (reg >= 0x24 && reg <= 0x27) ym2203TimerWrite(opn_timer, reg, val);
-    if (reg == 0x2D || reg == 0x2E || reg == 0x2F) ym2203TimerWrite(opn_timer, reg, val);
+    if ((reg >= 0x24 && reg <= 0x27) || (reg >= 0x2D && reg <= 0x2F)) { opnTimerSync(); ym2203TimerWrite(opn_timer, reg, val); }
     if (reg == 0x0E && (prev != val || !opn_porta_set)) {
         opn_porta_set = true;
         mzFdcSetReverse((val & 0x02) != 0);
@@ -536,19 +582,20 @@ static MZ_ALWAYS_INLINE void outBody(uint16_t port, uint8_t v) {
 #ifdef _MSC_VER
     if (mz_out_trace) mz_out_trace(port, v);
 #endif
+    if (p == 0xBD) { mzVideoWriteCgData(v); return; }
     switch (p) {
         case 0xA0: case 0xA1: case 0xA2: case 0xA3:
-        case 0xB0: case 0xB1: case 0xB2: case 0xB3: mzSioWrite(p, v); return;
+        case 0xB0: case 0xB1: case 0xB2: case 0xB3: irq_dirty = 1; mzSioWrite(p, v); return;
         case 0xCD: mzSioSelect(v); return;
         case 0xAE: mzVideoWriteIO(port, v); return;
         case 0xB4: bank_sel = v & 7; return;
         case 0xB5: setMapNext(v & 0x3F); return;
         case 0xB7: mode_reg = v & 3; return;
-        case 0xBD: mzVideoWriteCgData(v); return;
         case 0xBC: case 0xBE: case 0xBF: mzVideoWriteIO(port, v); return;
         case 0xC6:
             irqc[0].enb = (v & 8) != 0; irqc[1].enb = (v & 4) != 0; irqc[2].enb = (v & 2) != 0; irqc[3].enb = (v & 1) != 0;
             irqc_select = v;
+            irq_dirty = 1;
             return;
         case 0xC7:
             if (irqc_select & 0x80) irqc[0].vector = v;
@@ -558,7 +605,7 @@ static MZ_ALWAYS_INLINE void outBody(uint16_t port, uint8_t v) {
             return;
         case 0xC8:
             mz_cpu.icount -= 1; opn_addr = v;
-            if (v >= 0x2D && v <= 0x2F) { ym2203TimerWrite(opn_timer, v, 0); mzOpnWriteHook(v, 0); }
+            if (v >= 0x2D && v <= 0x2F) { opnTimerSync(); ym2203TimerWrite(opn_timer, v, 0); mzOpnWriteHook(v, 0); }
             return;
         case 0xC9: mz_cpu.icount -= 1; opnWrite(v); return;
         case 0xCC: mz_cpu.icount -= 3; rtcWrite(port >> 8, v); return;
@@ -570,11 +617,13 @@ static MZ_ALWAYS_INLINE void outBody(uint16_t port, uint8_t v) {
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
             mz_cpu.icount -= 1; mzFdcWriteIO(port, v); return;
         case 0xE0: case 0xE1: case 0xE2: case 0xE3: ppiWrite(p, v); return;
-        case 0xE4: case 0xE5: case 0xE6: case 0xE7: pitWrite(p, v); return;
+        case 0xE4: case 0xE5: case 0xE6: case 0xE7: pitSync(); pitWrite(p, v); pitPlan(); return;
         case 0xE8: case 0xE9: case 0xEA: case 0xEB: mz_cpu.icount -= 1; pioWrite(p, v); return;
         case 0xEF: joy_mode = v; return;
         case 0xF0: case 0xF1: case 0xF2: case 0xF3:
+            pitSync();
             for (int ch = 0; ch < 2; ch++) { pitGate(ch, true); pitGate(ch, false); pitGate(ch, true); }
+            pitPlan();
             return;
         case 0xF4: case 0xF5: case 0xF6: case 0xF7: mzVideoWriteIO(port, v); return;
         default: return;
@@ -587,17 +636,18 @@ static inline uint8_t ioRead(uint16_t port) {
     switch (p) {
         case 0xA0: case 0xA1: case 0xA2: case 0xA3:
         case 0xB0: case 0xB1: case 0xB2: case 0xB3:
+            irq_dirty = 1;
             return mzSioRead(p);
         case 0xB4: return bank_sel;
         case 0xB5: { const uint8_t v = page[bank_sel]; bank_sel = (bank_sel + 1) & 7; return v; }
         case 0xBC: case 0xBD: case 0xBE: case 0xBF: return mzVideoReadIO(port);
-        case 0xC8: mz_cpu.icount -= 1; return opn_timer.status & 3;
+        case 0xC8: mz_cpu.icount -= 1; opnTimerSync(); return opn_timer.status & 3;
         case 0xC9: mz_cpu.icount -= 1; return opnRead();
         case 0xCA: return 0x30;
         case 0xCC: mz_cpu.icount -= 3; return rtcReadReg(port >> 8);
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: mz_cpu.icount -= 1; return mzFdcReadIO(port);
         case 0xE0: case 0xE1: case 0xE2: case 0xE3: return ppiRead(p);
-        case 0xE4: case 0xE5: case 0xE6: case 0xE7: return pitRead(p);
+        case 0xE4: case 0xE5: case 0xE6: case 0xE7: pitSync(); return pitRead(p);
         case 0xE8: case 0xE9: case 0xEA: case 0xEB: mz_cpu.icount -= 1; return pioRead(p);
         case 0xEF: return joyRead();
         case 0xF4: case 0xF5: case 0xF6: case 0xF7: return mzVideoReadIO(port);
@@ -607,7 +657,7 @@ static inline uint8_t ioRead(uint16_t port) {
 extern "C" uint8_t MZ_FAST mzIoPeek(uint8_t port) {
     switch (port) {
         case 0xBC: case 0xBD: case 0xBE: case 0xBF: return mzVideoReadIO(port);
-        case 0xC8: return opn_timer.status & 3;
+        case 0xC8: opnTimerSync(); return opn_timer.status & 3;
         case 0xE0: case 0xE1: case 0xE2: return ppiRead(port);
     }
     return 0xFF;
@@ -647,7 +697,7 @@ void mzReset() {
     keyUpdate();
     ppi_a = 0; ppi_c = 0; ppi_ctrl = 0x9B;
     pitReset();
-    pit_acc = 0;
+    pit_pend = 0; pitPlan();
     memset(rtc_regs, 0, sizeof(rtc_regs));
     rtc_regs[0x0A] = 1; rtc_regs[0x0D] = 8; rtc_regs[0x0F] = 0x0C;
     rtc_p1 = rtc_p16 = false; rtc_cnt16 = 0; rtc_acc = 0;
@@ -659,7 +709,7 @@ void mzReset() {
     mzFdcSetReverse(false);
     ym2203TimerReset(opn_timer, 2000000);
     mzOpnWriteHook(0x2D, 0);
-    opn_us16_acc = 0;
+    opn_cyc_pend = opn_us16_rem = 0;
     joy_mode = 0x0F;
     mzSioReset();
     mzFdcReset();
@@ -675,13 +725,6 @@ void mzFrameStart() {
     keyUpdate();
 }
 
-void MZ_FAST mzLineStart(int line) {
-    mz_line = line;
-    mz_cyc_line = 241 + (((line * 160) % 448) < 160 ? 1 : 0);
-    mzVideoVline(line);
-    irqSignal(0, mzVideoVblankG());
-}
-
 static void specialReset() {
     z80_t &R = mz_cpu;
     R.pc.w = 0; R.sp.w = 0;
@@ -693,28 +736,62 @@ static void specialReset() {
     for (int b = 0; b < 8; b++) setMap(b, (uint8_t)b);
 }
 
-void MZ_FAST mzLineEnd(int line) {
-    const uint32_t cyc = (uint32_t)mz_cyc_line;
-    if (special_reset_req) { special_reset_req = false; specialReset(); }
-    if (ipl_reset_cyc >= 0) {
-        ipl_reset_cyc -= (int)cyc;
-        if (ipl_reset_cyc < 0) { mzReset(); z80core_reset(&mz_cpu); return; }
-    }
-    frame_cyc += cyc;
-    if (mz_sio_busy) mzSioTick(cyc);
-    pit_acc += cyc;
-    while (pit_acc >= 192) { pit_acc -= 192; pitInputClock(0, 1); }
-    rtc_acc += cyc;
+static MZ_ALWAYS_INLINE void lineStart(int line, int cyc) {
+    mz_line = line;
+    mz_cyc_line = cyc;
+    mzVideoVline(line);
+    irqSignal(0, mzVideoVblankG());
+}
+static MZ_ALWAYS_INLINE void lineIrq() {
+    if (irqWaiting() && mz_cpu.iff1) z80core_int(&mz_cpu, mzIrqAck());
+}
+static void rtcTick() {
     while (rtc_acc >= MZ_CPU_CLOCK / 32) {
         rtc_acc -= MZ_CPU_CLOCK / 32;
         if (++rtc_cnt16 >= 16) { rtc_cnt16 = 0; rtc_p1 = !rtc_p1; if (!rtc_p1) { rtcSecond(); if (rtc_regs[0x0D] & 8) rtcRead(); } }
         rtc_p16 = !rtc_p16;
         rtcPulse();
     }
-    opn_us16_acc += cyc * 16;
-    const uint32_t us16 = opn_us16_acc / 6;
-    opn_us16_acc -= us16 * 6;
-    ym2203TimerAdvance(opn_timer, us16);
-    mzFdcLineTick();
+}
+static bool resetTick(int cyc) {
+    if (special_reset_req) { special_reset_req = false; specialReset(); }
+    if (ipl_reset_cyc >= 0) {
+        ipl_reset_cyc -= cyc;
+        if (ipl_reset_cyc < 0) { mzReset(); z80core_reset(&mz_cpu); return true; }
+    }
+    return false;
+}
+static MZ_ALWAYS_INLINE void lineEnd(int line, uint32_t cyc) {
+    if ((special_reset_req | (ipl_reset_cyc >= 0)) && resetTick((int)cyc)) return;
+    frame_cyc += cyc;
+    if (mz_sio_busy) mzSioTick(cyc);
+    if ((pit_pend += cyc) >= pit_due) pitSync();
+    if ((rtc_acc += cyc) >= MZ_CPU_CLOCK / 32) rtcTick();
+    opn_cyc_pend += cyc;
+    if (mz_fdc_active) mzFdcLineTick();
     if (line < MZ_SCREEN_H && !mz_render_skip) mzRenderLine(line);
+}
+
+void mzLineStart(int line) { lineStart(line, 241 + (((line * 160) % 448) < 160 ? 1 : 0)); }
+void mzLineIrq() { lineIrq(); }
+void mzLineEnd(int line) { lineEnd(line, (uint32_t)mz_cyc_line); }
+
+void MZ_FAST mzRunFrame(volatile uint32_t *sndClock, volatile bool *ready) {
+    static uint32_t msAcc = 0;
+    static int cpuDebt = 0;
+    int phase = 0;
+    opnTimerSync();
+    for (int line = 0; line < MZ_LINES_FRAME; line++) {
+        const int cyc = phase < 160 ? 242 : 241;
+        phase += 160; if (phase >= 448) phase -= 448;
+        lineStart(line, cyc);
+        const int run = cyc - cpuDebt;
+        if (run > 0) cpuDebt = -mzZ80Run(&mz_cpu, run); else cpuDebt = -run;
+        lineIrq();
+        lineEnd(line, (uint32_t)cyc);
+        *sndClock += (uint32_t)cyc;
+        msAcc += (uint32_t)cyc;
+        if (msAcc >= 6000) { msAcc -= 6000; mzFdcTick1ms(); }
+        if (line == MZ_SCREEN_H) *ready = true;
+    }
 }
